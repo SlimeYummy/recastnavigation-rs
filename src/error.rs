@@ -25,3 +25,18 @@ pub enum RNError {
 }
 
 pub type RNResult<T> = Result<T, RNError>;
+
+pub trait BoolToRNResult {
+    fn to_rn_res(self) -> RNResult<()>;
+}
+
+impl BoolToRNResult for bool {
+    #[inline(always)]
+    fn to_rn_res(self) -> RNResult<()> {
+        if crate::raw::likely(self) {
+            Ok(())
+        } else {
+            Err(RNError::Failed)
+        }
+    }
+}
