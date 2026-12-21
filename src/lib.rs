@@ -3,6 +3,8 @@
 mod error;
 pub use error::*;
 
+mod raw;
+
 pub mod demo;
 pub mod detour;
 pub mod detour_crowd;
