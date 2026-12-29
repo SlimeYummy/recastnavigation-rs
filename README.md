@@ -15,7 +15,7 @@ We plan to support all features in original recastnavigation C++ project. Curren
 
 ### Examples
 
-The test cases under [./tests](https://github.com/FenQiDian/recastnavigation-rs/tree/master/tests) can be viewed as examples.
+The test cases under [./tests](https://github.com/SlimeYummy/recastnavigation-rs/tree/master/tests) can be viewed as examples.
 
 Recastnavigation-rs keeps the same API styles with original recastnavigation library. Therefore, you can also refer to the recastnavigation [demo](https://github.com/recastnavigation/recastnavigation/tree/main/RecastDemo).
 
@@ -25,4 +25,4 @@ In theory, recastnavigation-rs supports all platforms supported by rust. But I o
 - Windows/Ubuntu/Mac x64 (Github actions)
 - X64/Arm64 docker ([CircleCI](https://dl.circleci.com/status-badge/redirect/gh/SlimeYummy/recastnavigation-rs/tree/master))
 
-Maybe you can run cross-platform deterministic test cases under [./tests](https://github.com/FenQiDian/recastnavigation-rs/tree/master/tests) on your target platform.
+Maybe you can run cross-platform deterministic test cases under [./tests](https://github.com/SlimeYummy/recastnavigation-rs/tree/master/tests) on your target platform.

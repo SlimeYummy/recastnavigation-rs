@@ -3,10 +3,9 @@ name = "recastnavigation-rs"
 version = "0.1.0"
 authors = ["SlimeYummy <zzzcccnnn@outlook.com>"]
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.88"
 description = "A rust binding for recastnavigation path finding library adds cross-platform deterministic."
 license = "MPL-2.0"
-homepage = "https://github.com/SlimeYummy/recastnavigation-rs"
 repository = "https://github.com/SlimeYummy/recastnavigation-rs"
 keywords = ["pathfinding", "navmesh", "fixed-point", "recastnavigation", "game"]
 categories = ["game-development", "api-bindings"]
@@ -14,22 +13,28 @@ exclude = [
     "/.circleci",
     "/.github",
     "/.vscode",
+    "/docs",
     "/expected",
     "/output",
     "/resource",
     "/scripts",
+    "/tests",
     "/recastnavigation/.editorconfig",
     "/recastnavigation/.github",
     "/recastnavigation/CHANGELOG.md",
     "/recastnavigation/CODE_OF_CONDUCT.md",
     "/recastnavigation/Docs",
     "/recastnavigation/Doxyfile",
+    "/recastnavigation/RecastDemo/Bin",
+    "/recastnavigation/RecastDemo/Contrib",
+    "/recastnavigation/Tests",
 ]
 resolver = "2"
 
 [features]
 default = ["rkyv"]
 rkyv = ["dep:rkyv", "dep:miniz_oxide"]
+demo = ["dep:tobj"]
 
 [dependencies]
 cxx = "1"
@@ -37,7 +42,20 @@ miniz_oxide = { version = "0.8", optional = true }
 rkyv = { version = "0.8", optional = true }
 static_assertions = "1"
 thiserror = "2"
+tobj = { version = "4", default-features = false, optional = true }
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
 cxx-build = "1"
+
+[[test]]
+name = "solo_mesh"
+required-features = ["demo"]
+
+[[test]]
+name = "tile_mesh"
+required-features = ["demo"]
+
+[[test]]
+name = "query"
+required-features = ["rkyv"]
