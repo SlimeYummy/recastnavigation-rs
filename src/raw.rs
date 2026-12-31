@@ -27,14 +27,16 @@ fn empty_slice<'a, T>() -> &'a [T] {
     &[]
 }
 
+/// # Safety
+///
+/// If `ptr` is non-null, it must be valid for reads of `len` contiguous `T`
+/// elements for the duration of `'a` (and properly aligned).
 #[inline(always)]
-pub(crate) fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+pub(crate) unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if unlikely(ptr.is_null()) {
         debug_assert_eq!(len, 0, "null pointer with non-zero length");
         empty_slice()
     } else {
-        // SAFETY: the caller guarantees that `ptr` points to `len` valid
-        // elements (or to a valid allocation when `len == 0`).
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 }
@@ -45,14 +47,16 @@ fn empty_slice_mut<'a, T>() -> &'a mut [T] {
     &mut []
 }
 
+/// # Safety
+///
+/// If `ptr` is non-null, it must be valid for unique reads and writes of `len`
+/// contiguous `T` elements for the duration of `'a` (and properly aligned).
 #[inline(always)]
-pub(crate) fn slice_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
+pub(crate) unsafe fn slice_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
     if unlikely(ptr.is_null()) {
         debug_assert_eq!(len, 0, "null pointer with non-zero length");
         empty_slice_mut()
     } else {
-        // SAFETY: the caller guarantees that `ptr` points to `len` valid
-        // elements (or to a valid allocation when `len == 0`).
         unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 }
@@ -61,22 +65,27 @@ pub(crate) fn slice_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
 // ptr to ref
 //
 
+/// # Safety
+///
+/// If `ptr` is non-null, it must point to a valid, properly aligned `T` for `'a`.
 #[inline(always)]
-pub(crate) fn opt_ref<'a, T>(ptr: *const T) -> Option<&'a T> {
+pub(crate) unsafe fn opt_ref<'a, T>(ptr: *const T) -> Option<&'a T> {
     if unlikely(ptr.is_null()) {
         None
     } else {
-        // SAFETY: the caller guarantees `ptr` is valid for `'a`.
         Some(unsafe { &*ptr })
     }
 }
 
+/// # Safety
+///
+/// If `ptr` is non-null, it must point to a valid, properly aligned, uniquely
+/// accessible `T` for `'a`.
 #[inline(always)]
-pub(crate) fn opt_ref_mut<'a, T>(ptr: *mut T) -> Option<&'a mut T> {
+pub(crate) unsafe fn opt_ref_mut<'a, T>(ptr: *mut T) -> Option<&'a mut T> {
     if unlikely(ptr.is_null()) {
         None
     } else {
-        // SAFETY: the caller guarantees `ptr` is valid for `'a`.
         Some(unsafe { &mut *ptr })
     }
 }
