@@ -17,5 +17,6 @@ Cargo.lock
 .vscode/
 
 output/
+docs/
 
 flag_check*
