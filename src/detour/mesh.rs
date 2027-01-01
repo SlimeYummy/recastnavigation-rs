@@ -3,10 +3,12 @@ use static_assertions::const_assert_eq;
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::{mem, ptr};
 
-use crate::detour::base::{DtAABB, DtBuf};
-use crate::error::RNResult;
+use crate::detour::base::{DtBuf, DtSegment};
+use crate::error::{RNError, RNResult};
+use crate::raw::{self, unlikely};
 
 pub const DT_VERTS_PER_POLYGON: usize = 6;
 
@@ -38,7 +40,7 @@ pub(crate) mod ffi {
     unsafe extern "C++" {
         include!("recastnavigation-rs/src/detour/detour-ffi.h");
 
-        type dtStatus = crate::detour::base::ffi::dtStatus;
+        type dtStatus = crate::detour::base::inner::DtStatus;
 
         type dtPolyRef = crate::detour::mesh::DtPolyRef;
         type dtTileRef = crate::detour::mesh::DtTileRef;
@@ -78,8 +80,8 @@ pub(crate) mod ffi {
             lastRef: dtTileRef,
             result: *mut dtTileRef,
         ) -> dtStatus;
-        unsafe fn removeTile(
-            self: Pin<&mut dtNavMesh>,
+        unsafe fn dtnm_removeTile(
+            navMesh: Pin<&mut dtNavMesh>,
             re: dtTileRef,
             data: *mut *mut u8,
             dataSize: *mut i32,
@@ -120,7 +122,7 @@ pub(crate) mod ffi {
         unsafe fn getPolyArea(self: &dtNavMesh, re: dtPolyRef, resultArea: *mut u8) -> dtStatus;
         unsafe fn getTileStateSize(self: &dtNavMesh, tile: *const dtMeshTile) -> i32;
         fn encodePolyId(self: &dtNavMesh, salt: u32, it: u32, ip: u32) -> dtPolyRef;
-        unsafe fn decodePolyId(self: &dtNavMesh, re: dtPolyRef, salt: &mut u32, it: &mut u32, ip: &mut u32);
+        fn decodePolyId(self: &dtNavMesh, re: dtPolyRef, salt: &mut u32, it: &mut u32, ip: &mut u32);
         fn decodePolyIdSalt(self: &dtNavMesh, re: dtPolyRef) -> u32;
         fn decodePolyIdTile(self: &dtNavMesh, re: dtPolyRef) -> u32;
         fn decodePolyIdPoly(self: &dtNavMesh, re: dtPolyRef) -> u32;
@@ -277,7 +279,7 @@ unsafe impl ExternType for DtBVNode {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct DtOffMeshConnection {
-    pub pos: DtAABB,
+    pub pos: DtSegment,
     pub rad: f32,
     pub poly: u16,
     pub flags: u8,
@@ -364,6 +366,7 @@ unsafe impl ExternType for CxxDtMeshTile {
     type Kind = cxx::kind::Trivial;
 }
 
+#[repr(transparent)]
 pub struct DtMeshTile(CxxDtMeshTile);
 
 impl Deref for DtMeshTile {
@@ -371,20 +374,20 @@ impl Deref for DtMeshTile {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for DtMeshTile {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
 impl Debug for DtMeshTile {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -411,136 +414,118 @@ impl DtMeshTile {
 
     #[inline]
     pub fn header(&self) -> Option<&DtMeshHeader> {
-        unsafe {
-            if self.header.is_null() {
-                None
-            } else {
-                Some(&*self.header)
-            }
-        }
+        unsafe { raw::opt_ref(self.header) }
     }
 
     #[inline]
     pub fn header_mut(&mut self) -> Option<&mut DtMeshHeader> {
-        unsafe {
-            if self.header.is_null() {
-                None
-            } else {
-                Some(&mut *self.header)
-            }
-        }
+        unsafe { raw::opt_ref_mut(self.header) }
     }
 
     #[inline]
     pub fn polys(&self) -> &[DtPoly] {
         let poly_count = self.header().map_or(0, |h| h.poly_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.polys, poly_count) };
+        unsafe { raw::slice(self.polys, poly_count) }
     }
 
     #[inline]
     pub fn polys_mut(&mut self) -> &mut [DtPoly] {
         let poly_count = self.header().map_or(0, |h| h.poly_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.polys, poly_count) };
+        unsafe { raw::slice_mut(self.polys, poly_count) }
     }
 
     #[inline]
     pub fn verts(&self) -> &[[f32; 3]] {
         let vert_count = self.header().map_or(0, |h| h.vert_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.verts, vert_count) };
+        unsafe { raw::slice(self.verts, vert_count) }
     }
 
     #[inline]
     pub fn verts_mut(&mut self) -> &mut [[f32; 3]] {
         let vert_count = self.header().map_or(0, |h| h.vert_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.verts, vert_count) };
+        unsafe { raw::slice_mut(self.verts, vert_count) }
     }
 
     #[inline]
     pub fn links(&self) -> &[DtLink] {
         let link_count = self.header().map_or(0, |h| h.max_link_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.links, link_count) };
+        unsafe { raw::slice(self.links, link_count) }
     }
 
     #[inline]
     pub fn links_mut(&mut self) -> &mut [DtLink] {
         let link_count = self.header().map_or(0, |h| h.max_link_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.links, link_count) };
+        unsafe { raw::slice_mut(self.links, link_count) }
     }
 
     #[inline]
     pub fn detail_meshes(&self) -> &[DtPolyDetail] {
         let detail_mesh_count = self.header().map_or(0, |h| h.detail_mesh_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.detail_meshes, detail_mesh_count) };
+        unsafe { raw::slice(self.detail_meshes, detail_mesh_count) }
     }
 
     #[inline]
     pub fn detail_meshes_mut(&mut self) -> &mut [DtPolyDetail] {
         let detail_mesh_count = self.header().map_or(0, |h| h.detail_mesh_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.detail_meshes, detail_mesh_count) };
+        unsafe { raw::slice_mut(self.detail_meshes, detail_mesh_count) }
     }
 
     #[inline]
     pub fn detail_verts(&self) -> &[[f32; 3]] {
         let detail_vert_count = self.header().map_or(0, |h| h.detail_vert_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.detail_verts, detail_vert_count) };
+        unsafe { raw::slice(self.detail_verts, detail_vert_count) }
     }
 
     #[inline]
     pub fn detail_verts_mut(&mut self) -> &mut [[f32; 3]] {
         let detail_vert_count = self.header().map_or(0, |h| h.detail_vert_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.detail_verts, detail_vert_count) };
+        unsafe { raw::slice_mut(self.detail_verts, detail_vert_count) }
     }
 
     #[inline]
     pub fn detail_tris(&self) -> &[[u8; 4]] {
         let detail_tri_count = self.header().map_or(0, |h| h.detail_tri_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.detail_tris, detail_tri_count) };
+        unsafe { raw::slice(self.detail_tris, detail_tri_count) }
     }
 
     #[inline]
     pub fn detail_tris_mut(&mut self) -> &mut [[u8; 4]] {
         let detail_tri_count = self.header().map_or(0, |h| h.detail_tri_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.detail_tris, detail_tri_count) };
+        unsafe { raw::slice_mut(self.detail_tris, detail_tri_count) }
     }
 
     #[inline]
     pub fn bv_tree(&self) -> &[DtBVNode] {
         let bv_node_count = self.header().map_or(0, |h| h.bv_node_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.bv_tree, bv_node_count) };
+        unsafe { raw::slice(self.bv_tree, bv_node_count) }
     }
 
     #[inline]
     pub fn bv_tree_mut(&mut self) -> &mut [DtBVNode] {
         let bv_node_count = self.header().map_or(0, |h| h.bv_node_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.bv_tree, bv_node_count) };
+        unsafe { raw::slice_mut(self.bv_tree, bv_node_count) }
     }
 
     #[inline]
     pub fn off_mesh_cons(&self) -> &[DtOffMeshConnection] {
         let off_mesh_con_count = self.header().map_or(0, |h| h.off_mesh_con_count as usize);
-        return unsafe { std::slice::from_raw_parts(self.off_mesh_cons, off_mesh_con_count) };
+        unsafe { raw::slice(self.off_mesh_cons, off_mesh_con_count) }
     }
 
     #[inline]
     pub fn off_mesh_cons_mut(&mut self) -> &mut [DtOffMeshConnection] {
         let off_mesh_con_count = self.header().map_or(0, |h| h.off_mesh_con_count as usize);
-        return unsafe { std::slice::from_raw_parts_mut(self.off_mesh_cons, off_mesh_con_count) };
+        unsafe { raw::slice_mut(self.off_mesh_cons, off_mesh_con_count) }
     }
 
     #[inline]
     pub fn data(&self) -> &[u8] {
-        if self.data.is_null() {
-            return &[];
-        }
-        return unsafe { std::slice::from_raw_parts(self.data, self.data_size()) };
+        unsafe { raw::slice(self.data, self.data_size()) }
     }
 
     #[inline]
     pub fn data_mut(&mut self) -> &mut [u8] {
-        if self.data.is_null() {
-            return &mut [];
-        }
-        return unsafe { std::slice::from_raw_parts_mut(self.data, self.data_size()) };
+        unsafe { raw::slice_mut(self.data, self.data_size()) }
     }
 
     #[inline]
@@ -550,18 +535,12 @@ impl DtMeshTile {
 
     #[inline]
     pub fn next(&self) -> Option<&DtMeshTile> {
-        if self.next.is_null() {
-            return None;
-        }
-        Some(unsafe { &*(self.next as *const DtMeshTile) })
+        unsafe { raw::opt_ref(self.next as *const DtMeshTile) }
     }
 
     #[inline]
     pub fn next_mut(&mut self) -> Option<&mut DtMeshTile> {
-        if self.next.is_null() {
-            return None;
-        }
-        Some(unsafe { &mut *(self.next as *mut DtMeshTile) })
+        unsafe { raw::opt_ref_mut(self.next as *mut DtMeshTile) }
     }
 }
 
@@ -594,63 +573,68 @@ unsafe impl ExternType for DtNavMeshParams {
 // DtNavMesh
 //
 
-#[derive(Debug)]
-pub struct DtNavMesh(*mut ffi::dtNavMesh);
+// The C++ `dtNavMesh` is a non-thread-safe shared resource.
+// So there's no problem using Rc to share this reference.
+pub(crate) struct DtNavMeshInner {
+    ptr: *mut ffi::dtNavMesh,
+}
 
-impl Drop for DtNavMesh {
+impl Drop for DtNavMeshInner {
     fn drop(&mut self) {
-        unsafe { ffi::dtFreeNavMesh(self.0) };
-        self.0 = std::ptr::null_mut();
+        unsafe { ffi::dtFreeNavMesh(self.ptr) };
+        self.ptr = std::ptr::null_mut();
     }
 }
 
-impl Default for DtNavMesh {
-    fn default() -> Self {
-        Self::new()
+pub struct DtNavMesh(Rc<DtNavMeshInner>);
+
+impl fmt::Debug for DtNavMesh {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DtNavMesh").field(&self.0.ptr).finish()
     }
 }
 
 impl DtNavMesh {
     #[inline]
-    pub fn new() -> DtNavMesh {
-        DtNavMesh(ffi::dtAllocNavMesh())
-    }
-
-    #[inline]
-    pub(crate) unsafe fn from_ptr(ptr: *mut ffi::dtNavMesh) -> DtNavMesh {
-        DtNavMesh(ptr)
+    fn alloc() -> DtNavMesh {
+        let ptr = ffi::dtAllocNavMesh();
+        assert!(!ptr.is_null(), "dtNavMesh allocation failed");
+        DtNavMesh(Rc::new(DtNavMeshInner { ptr }))
     }
 
     #[inline]
     fn inner(&self) -> &ffi::dtNavMesh {
-        unsafe { &*self.0 }
+        unsafe { &*self.0.ptr }
+    }
+
+    #[inline]
+    pub(crate) fn shared(&self) -> Rc<DtNavMeshInner> {
+        Rc::clone(&self.0)
     }
 
     #[inline]
     fn inner_mut(&mut self) -> Pin<&mut ffi::dtNavMesh> {
-        unsafe { Pin::new_unchecked(&mut *self.0) }
+        unsafe { Pin::new_unchecked(&mut *self.0.ptr) }
     }
 
     #[inline]
     pub fn as_ptr(&self) -> *const ffi::dtNavMesh {
-        self.0
-    }
-
-    #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut ffi::dtNavMesh {
-        self.0
+        self.0.ptr
     }
 
     #[inline]
     pub fn with_params(params: &DtNavMeshParams) -> RNResult<DtNavMesh> {
-        let mut mesh = DtNavMesh::new();
+        let mut mesh = DtNavMesh::alloc();
         unsafe { mesh.inner_mut().init_with_params(params) }.to_result()?;
         Ok(mesh)
     }
 
     #[inline]
     pub fn with_data(buf: DtBuf) -> RNResult<DtNavMesh> {
-        let mut mesh = DtNavMesh::new();
+        if !buf.is_valid() {
+            return Err(RNError::InvalidParam);
+        }
+        let mut mesh = DtNavMesh::alloc();
         unsafe {
             mesh.inner_mut()
                 .init_with_data(buf.data, buf.len() as i32, DT_TILE_FREE_DATA)
@@ -662,11 +646,14 @@ impl DtNavMesh {
 
     #[inline]
     pub fn params(&self) -> &DtNavMeshParams {
-        return unsafe { &*self.inner().getParams() };
+        unsafe { &*self.inner().getParams() }
     }
 
     #[inline]
     pub fn add_tile(&mut self, buf: DtBuf, last_ref: DtTileRef) -> RNResult<DtTileRef> {
+        if !buf.is_valid() {
+            return Err(RNError::InvalidParam);
+        }
         let mut re = DtTileRef::default();
         unsafe {
             self.inner_mut()
@@ -677,9 +664,13 @@ impl DtNavMesh {
         Ok(re)
     }
 
+    /// Removes the tile identified by `re` and returns ownership of its underlying `DtBuf`.
     #[inline]
-    pub fn remove_tile(&mut self, re: DtTileRef) -> RNResult<()> {
-        return unsafe { self.inner_mut().removeTile(re, ptr::null_mut(), ptr::null_mut()) }.to_result();
+    pub fn remove_tile(&mut self, re: DtTileRef) -> RNResult<DtBuf> {
+        let mut data = ptr::null_mut();
+        let mut size = 0;
+        unsafe { ffi::dtnm_removeTile(self.inner_mut(), re, &mut data, &mut size) }.to_result()?;
+        Ok(DtBuf::from_raw(data, size))
     }
 
     #[inline]
@@ -691,11 +682,10 @@ impl DtNavMesh {
 
     #[inline]
     pub fn get_tile_at(&self, x: i32, y: i32, layer: i32) -> Option<&DtMeshTile> {
-        let tile = unsafe { self.inner().getTileAt(x, y, layer) };
-        if tile.is_null() {
-            return None;
+        unsafe {
+            let tile = self.inner().getTileAt(x, y, layer);
+            raw::opt_ref(tile as *const DtMeshTile)
         }
-        Some(unsafe { &*(tile as *const DtMeshTile) })
     }
 
     #[inline]
@@ -709,35 +699,39 @@ impl DtNavMesh {
 
     #[inline]
     pub fn get_tile_ref_at(&self, x: i32, y: i32, layer: i32) -> DtTileRef {
-        return self.inner().getTileRefAt(x, y, layer);
+        self.inner().getTileRefAt(x, y, layer)
     }
 
+    /// # Safety
+    ///
+    /// `tile` must belong to this navmesh. The C++ implementation computes the
+    /// tile index with pointer arithmetic against this navmesh's tile array.
     #[inline]
-    pub fn get_tile_ref(&self, tile: &DtMeshTile) -> DtTileRef {
-        return unsafe { self.inner().getTileRef(tile.inner()) };
+    pub unsafe fn get_tile_ref(&self, tile: &DtMeshTile) -> DtTileRef {
+        self.inner().getTileRef(tile.inner())
     }
 
     #[inline]
     pub fn get_tile_by_ref(&self, re: DtTileRef) -> Option<&DtMeshTile> {
-        let tile = unsafe { self.inner().getTileByRef(re) };
-        if tile.is_null() {
-            return None;
+        unsafe {
+            let tile = self.inner().getTileByRef(re);
+            raw::opt_ref(tile as *const DtMeshTile)
         }
-        Some(unsafe { &*(tile as *const DtMeshTile) })
     }
 
     #[inline]
     pub fn max_tiles(&self) -> i32 {
-        return self.inner().getMaxTiles();
+        self.inner().getMaxTiles()
     }
 
     #[inline]
     pub fn get_tile(&self, i: i32) -> Option<&DtMeshTile> {
-        let tile = unsafe { self.inner().getTile(i) };
-        if tile.is_null() {
+        if unlikely(i < 0 || i >= self.max_tiles()) {
             return None;
         }
-        Some(unsafe { &*(tile as *const DtMeshTile) })
+        // C++ `getTile` returns `&m_tiles[i]` unconditionally; only the index
+        // check above can fail.
+        Some(unsafe { &*(self.inner().getTile(i) as *const DtMeshTile) })
     }
 
     #[inline]
@@ -748,6 +742,15 @@ impl DtNavMesh {
         Ok(unsafe { (&*(tile as *const DtMeshTile), &*poly) })
     }
 
+    /// Unchecked variant of [`DtNavMesh::get_tile_and_poly_by_ref`].
+    ///
+    /// # Safety
+    ///
+    /// `re` must be a valid, live poly ref of this nav mesh (previously
+    /// returned by this instance, e.g. from a query, and not removed by
+    /// [`DtNavMesh::remove_tile`]). With an invalid or foreign ref the C++
+    /// side skips its validity checks and may dereference arbitrary memory,
+    /// unlike the checked variant, which returns `RNResult`.
     #[inline]
     pub unsafe fn get_tile_and_poly_by_ref_unsafe(&self, re: DtPolyRef) -> (&DtMeshTile, &DtPoly) {
         let mut tile = std::ptr::null();
@@ -761,6 +764,15 @@ impl DtNavMesh {
         self.inner().isValidPolyRef(re)
     }
 
+    /// Base poly ref of a tile (see C++ `dtNavMesh::getPolyRefBase`).
+    ///
+    /// # Safety
+    ///
+    /// `tile` must belong to *this* nav mesh: the C++ implementation derives
+    /// the tile index via pointer arithmetic against its own tile array, so a
+    /// tile from another instance (or a stale pointer) leads to undefined
+    /// behavior. Obtain tiles through `self.get_tile(...)` and derive refs
+    /// from them.
     #[inline]
     pub unsafe fn get_poly_ref_base(&self, tile: &DtMeshTile) -> DtPolyRef {
         self.inner().getPolyRefBase(tile.inner())
@@ -783,13 +795,13 @@ impl DtNavMesh {
     }
 
     #[inline]
-    pub fn get_off_mesh_connection_by_ref(&self, re: DtPolyRef) -> &DtOffMeshConnection {
-        return unsafe { &*self.inner().getOffMeshConnectionByRef(re) };
+    pub fn get_off_mesh_connection_by_ref(&self, re: DtPolyRef) -> Option<&DtOffMeshConnection> {
+        unsafe { raw::opt_ref(self.inner().getOffMeshConnectionByRef(re)) }
     }
 
     #[inline]
     pub fn set_poly_flags(&mut self, re: DtPolyRef, flags: u16) -> RNResult<()> {
-        return self.inner_mut().setPolyFlags(re, flags).to_result();
+        self.inner_mut().setPolyFlags(re, flags).to_result()
     }
 
     #[inline]
@@ -801,7 +813,7 @@ impl DtNavMesh {
 
     #[inline]
     pub fn set_poly_area(&mut self, re: DtPolyRef, area: u8) -> RNResult<()> {
-        return self.inner_mut().setPolyArea(re, area).to_result();
+        self.inner_mut().setPolyArea(re, area).to_result()
     }
 
     #[inline]
@@ -811,29 +823,47 @@ impl DtNavMesh {
         Ok(area)
     }
 
+    /// Serialized state size of a tile (see C++ `getTileStateSize`).
+    ///
+    /// # Safety
+    ///
+    /// `tile` must belong to *this* nav mesh, for the same reason as
+    /// [`DtNavMesh::get_poly_ref_base`].
     #[inline]
     pub unsafe fn get_tile_state_size(&self, tile: &DtMeshTile) -> usize {
-        return self.inner().getTileStateSize(tile.inner()) as usize;
+        self.inner().getTileStateSize(tile.inner()) as usize
     }
 
+    /// Serializes a tile's mutable state into `data` (see C++ `storeTileState`).
+    ///
+    /// # Safety
+    ///
+    /// `re` must be a live tile ref of *this* nav mesh, and `data` must have
+    /// room for at least [`DtNavMesh::get_tile_state_size`] bytes.
     #[inline]
     pub unsafe fn store_tile_state(&self, re: DtTileRef, data: &mut [u8]) -> RNResult<()> {
-        return unsafe { ffi::dtmt_storeTileState(self.inner(), re, data.as_mut_ptr(), data.len() as i32) }.to_result();
+        unsafe { ffi::dtmt_storeTileState(self.inner(), re, data.as_mut_ptr(), data.len() as i32) }.to_result()
     }
 
+    /// Restores a tile's mutable state from `data` (see C++ `restoreTileState`).
+    ///
+    /// # Safety
+    ///
+    /// `re` must be a live tile ref of *this* nav mesh, and `data` must
+    /// contain a buffer previously produced by [`DtNavMesh::store_tile_state`]
+    /// (at least [`DtNavMesh::get_tile_state_size`] bytes).
     #[inline]
     pub unsafe fn restore_tile_state(&mut self, re: DtTileRef, data: &[u8]) -> RNResult<()> {
-        return unsafe { ffi::dtmt_restoreTileState(self.inner_mut(), re, data.as_ptr(), data.len() as i32) }
-            .to_result();
+        unsafe { ffi::dtmt_restoreTileState(self.inner_mut(), re, data.as_ptr(), data.len() as i32) }.to_result()
     }
 
     #[inline]
     pub fn encode_poly_id(&self, salt: u32, it: u32, ip: u32) -> DtPolyRef {
-        return self.inner().encodePolyId(salt, it, ip);
+        self.inner().encodePolyId(salt, it, ip)
     }
 
     #[inline]
-    pub unsafe fn decode_poly_id(&self, re: DtPolyRef) -> (u32, u32, u32) {
+    pub fn decode_poly_id(&self, re: DtPolyRef) -> (u32, u32, u32) {
         let mut salt = 0;
         let mut it = 0;
         let mut ip = 0;
@@ -843,16 +873,16 @@ impl DtNavMesh {
 
     #[inline]
     pub fn decode_poly_id_salt(&self, re: DtPolyRef) -> u32 {
-        return self.inner().decodePolyIdSalt(re);
+        self.inner().decodePolyIdSalt(re)
     }
 
     #[inline]
     pub fn decode_poly_id_tile(&self, re: DtPolyRef) -> u32 {
-        return self.inner().decodePolyIdTile(re);
+        self.inner().decodePolyIdTile(re)
     }
 
     #[inline]
     pub fn decode_poly_id_poly(&self, re: DtPolyRef) -> u32 {
-        return self.inner().decodePolyIdPoly(re);
+        self.inner().decodePolyIdPoly(re)
     }
 }
