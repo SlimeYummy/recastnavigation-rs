@@ -1,12 +1,17 @@
+#![allow(clippy::too_many_arguments)]
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("recastnavigation-rs bitfield wrappers require a little-endian target");
+
 use cxx::{type_id, ExternType, UniquePtr};
 use static_assertions::const_assert_eq;
 use std::fmt::{self, Debug, Formatter};
 use std::mem;
-use std::ops::{Deref, DerefMut};
+use std::ops::{BitAndAssign, BitOrAssign, BitXorAssign, Deref, DerefMut};
 use std::pin::Pin;
-use std::slice;
 
-use crate::error::{RNError, RNResult};
+use crate::error::{BoolToRNResult, RNError, RNResult};
+use crate::raw::{self, unlikely};
 
 pub const RC_SPAN_HEIGHT_BITS: u32 = 13;
 pub const RC_SPAN_MAX_HEIGHT: u32 = (1 << RC_SPAN_HEIGHT_BITS) - 1;
@@ -68,6 +73,7 @@ pub(crate) mod ffi {
     }
 
     #[repr(i32)]
+    #[derive(BitOr, BitAnd, BitXor, Copy, Clone, PartialEq, Eq, Debug)]
     enum rcBuildContoursFlags {
         RC_CONTOUR_TESS_WALL_EDGES = 0x01,
         RC_CONTOUR_TESS_AREA_EDGES = 0x02,
@@ -356,7 +362,29 @@ pub(crate) mod ffi {
 
 pub type RcLogCategory = ffi::rcLogCategory;
 pub type RcTimerLabel = ffi::rcTimerLabel;
+
 pub type RcBuildContoursFlags = ffi::rcBuildContoursFlags;
+
+impl BitOrAssign for ffi::rcBuildContoursFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.repr |= rhs.repr;
+    }
+}
+
+impl BitAndAssign for ffi::rcBuildContoursFlags {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.repr &= rhs.repr;
+    }
+}
+
+impl BitXorAssign for ffi::rcBuildContoursFlags {
+    #[inline]
+    fn bitxor_assign(&mut self, rhs: Self) {
+        self.repr ^= rhs.repr;
+    }
+}
 
 //
 // RcContext
@@ -366,17 +394,16 @@ pub struct RcContext(UniquePtr<ffi::rcContext>);
 
 impl Debug for RcContext {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return f
-            .debug_tuple("RcContext")
-            .field(&unsafe { mem::transmute_copy::<_, *const ffi::rcContext>(&self.0) })
-            .finish();
+        f.debug_tuple("RcContext").field(&self.0.as_ptr()).finish()
     }
 }
 
 impl RcContext {
     #[inline]
     pub fn new(state: bool) -> RcContext {
-        RcContext(ffi::rcNewContext(state))
+        let context = ffi::rcNewContext(state);
+        assert!(!context.as_ptr().is_null(), "rcContext allocation failed");
+        RcContext(context)
     }
 
     #[inline]
@@ -499,7 +526,6 @@ unsafe impl ExternType for RcConfig {
 //
 
 #[repr(C)]
-#[derive(Clone)]
 pub struct RcSpan {
     pub bits: u32,
     next: *const RcSpan,
@@ -540,7 +566,7 @@ impl RcSpan {
 
     #[inline]
     pub fn set_smax(&mut self, smax: u32) {
-        self.bits = (self.bits & !RC_SPAN_SMAX_MASK) | ((smax << RC_SPAN_SMAX_OFF) | RC_SPAN_SMAX_MASK);
+        self.bits = (self.bits & !RC_SPAN_SMAX_MASK) | ((smax << RC_SPAN_SMAX_OFF) & RC_SPAN_SMAX_MASK);
     }
 
     #[inline]
@@ -550,28 +576,23 @@ impl RcSpan {
 
     #[inline]
     pub fn set_area(&mut self, area: u32) {
-        self.bits = (self.bits & !RC_SPAN_AREA_MASK) | (area << RC_SPAN_AREA_OFF);
+        self.bits = (self.bits & !RC_SPAN_AREA_MASK) | ((area << RC_SPAN_AREA_OFF) & RC_SPAN_AREA_MASK);
     }
 
     #[inline]
     pub fn next(&self) -> Option<&RcSpan> {
-        if self.next.is_null() {
-            None
-        } else {
-            Some(unsafe { &*self.next })
-        }
+        unsafe { raw::opt_ref(self.next) }
     }
 }
 
 impl Debug for RcSpan {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return f
-            .debug_struct("RcSpan")
+        f.debug_struct("RcSpan")
             .field("smin", &self.smin())
             .field("smax", &self.smax())
             .field("area", &self.area())
             .field("next", &self.next())
-            .finish();
+            .finish()
     }
 }
 
@@ -580,7 +601,7 @@ impl Debug for RcSpan {
 //
 
 #[repr(C)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RcSpanPool {
     next: *const RcSpanPool,
     pub items: [RcSpan; RC_SPANS_PER_POOL],
@@ -623,7 +644,7 @@ const_assert_eq!(mem::size_of::<CxxRcHeightfield>(), 52);
 
 unsafe impl ExternType for CxxRcHeightfield {
     type Id = type_id!("rcHeightfield");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcHeightfield(*mut CxxRcHeightfield);
@@ -633,14 +654,14 @@ impl Deref for RcHeightfield {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcHeightfield {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -650,16 +671,12 @@ impl Drop for RcHeightfield {
     }
 }
 
-impl Default for RcHeightfield {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcHeightfield {
     #[inline]
-    pub fn new() -> RcHeightfield {
-        RcHeightfield(unsafe { ffi::rcAllocHeightfield() })
+    fn alloc() -> RcHeightfield {
+        let ptr = unsafe { ffi::rcAllocHeightfield() };
+        assert!(!ptr.is_null(), "rcHeightfield allocation failed");
+        RcHeightfield(ptr)
     }
 
     #[inline]
@@ -694,32 +711,24 @@ impl RcHeightfield {
 
     #[inline]
     pub fn get_span(&self, idx: usize) -> Option<&RcSpan> {
-        if idx >= (self.width() * self.height()) as usize {
+        if unlikely(idx >= (self.width() * self.height()) as usize) {
             return None;
         }
-        let span = unsafe { *self.spans.add(idx) };
-        if span.is_null() {
-            return None;
-        }
-        Some(unsafe { &*span })
+        unsafe { raw::opt_ref(*self.spans.add(idx)) }
     }
 
     #[inline]
     pub fn get_span_mut(&mut self, idx: usize) -> Option<&mut RcSpan> {
-        if idx >= (self.width() * self.height()) as usize {
+        if unlikely(idx >= (self.width() * self.height()) as usize) {
             return None;
         }
-        let span = unsafe { *self.spans.add(idx) };
-        if span.is_null() {
-            return None;
-        }
-        Some(unsafe { &mut *span })
+        unsafe { raw::opt_ref_mut(*self.spans.add(idx)) }
     }
 }
 
 impl Debug for RcHeightfield {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -762,17 +771,17 @@ impl RcCompactCell {
 
     #[inline]
     pub fn set_count(&mut self, count: u32) {
-        self.bits = (self.bits & !RC_COMPACT_CELL_COUNT_MASK) | (count << RC_COMPACT_CELL_COUNT_OFF);
+        self.bits = (self.bits & !(RC_COMPACT_CELL_COUNT_MASK << RC_COMPACT_CELL_COUNT_OFF))
+            | ((count & RC_COMPACT_CELL_COUNT_MASK) << RC_COMPACT_CELL_COUNT_OFF);
     }
 }
 
 impl Debug for RcCompactCell {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return f
-            .debug_struct("RcCompactCell")
+        f.debug_struct("RcCompactCell")
             .field("index", &self.index())
             .field("count", &self.count())
-            .finish();
+            .finish()
     }
 }
 
@@ -817,19 +826,19 @@ impl RcCompactSpan {
 
     #[inline]
     pub fn set_h(&mut self, h: u32) {
-        self.bits = (self.bits & !RC_COMPACT_SPAN_H_MASK) | (h << RC_COMPACT_SPAN_H_OFF);
+        self.bits = (self.bits & !(RC_COMPACT_SPAN_H_MASK << RC_COMPACT_SPAN_H_OFF))
+            | ((h & RC_COMPACT_SPAN_H_MASK) << RC_COMPACT_SPAN_H_OFF);
     }
 }
 
 impl Debug for RcCompactSpan {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return f
-            .debug_struct("RcCompactSpan")
+        f.debug_struct("RcCompactSpan")
             .field("y", &self.y)
             .field("reg", &self.reg)
             .field("con", &self.con())
             .field("h", &self.h())
-            .finish();
+            .finish()
     }
 }
 
@@ -866,7 +875,7 @@ const_assert_eq!(mem::size_of::<CxxRcCompactHeightfield>(), 76);
 
 unsafe impl ExternType for CxxRcCompactHeightfield {
     type Id = type_id!("rcCompactHeightfield");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcCompactHeightfield(*mut ffi::rcCompactHeightfield);
@@ -876,14 +885,14 @@ impl Deref for RcCompactHeightfield {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcCompactHeightfield {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -893,16 +902,12 @@ impl Drop for RcCompactHeightfield {
     }
 }
 
-impl Default for RcCompactHeightfield {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcCompactHeightfield {
     #[inline]
-    pub fn new() -> RcCompactHeightfield {
-        RcCompactHeightfield(unsafe { ffi::rcAllocCompactHeightfield() })
+    fn alloc() -> RcCompactHeightfield {
+        let ptr = unsafe { ffi::rcAllocCompactHeightfield() };
+        assert!(!ptr.is_null(), "rcCompactHeightfield allocation failed");
+        RcCompactHeightfield(ptr)
     }
 
     #[inline]
@@ -942,58 +947,58 @@ impl RcCompactHeightfield {
 
     #[inline]
     pub fn cells(&self) -> &[RcCompactCell] {
-        return unsafe { slice::from_raw_parts(self.cells, (self.width() * self.height()) as usize) };
+        unsafe { raw::slice(self.cells, (self.width() * self.height()) as usize) }
     }
 
     #[inline]
     pub fn cells_mut(&mut self) -> &mut [RcCompactCell] {
-        return unsafe { slice::from_raw_parts_mut(self.cells, (self.width() * self.height()) as usize) };
+        unsafe { raw::slice_mut(self.cells, (self.width() * self.height()) as usize) }
     }
 
     #[inline]
     pub fn spans(&self) -> &[RcCompactSpan] {
-        return unsafe { slice::from_raw_parts(self.spans, self.span_count()) };
+        unsafe { raw::slice(self.spans, self.span_count()) }
     }
 
     #[inline]
     pub fn spans_mut(&mut self) -> &mut [RcCompactSpan] {
-        return unsafe { slice::from_raw_parts_mut(self.spans, self.span_count()) };
+        unsafe { raw::slice_mut(self.spans, self.span_count()) }
     }
 
     #[inline]
     pub fn dist(&self) -> &[u16] {
         let dist_ptr = self.dist;
         let mut dist_len = self.span_count();
-        if dist_ptr.is_null() {
+        if unlikely(dist_ptr.is_null()) {
             dist_len = 0;
         }
-        return unsafe { slice::from_raw_parts(dist_ptr, dist_len) };
+        unsafe { raw::slice(dist_ptr, dist_len) }
     }
 
     #[inline]
     pub fn dist_mut(&mut self) -> &mut [u16] {
         let dist_ptr = self.dist;
         let mut dist_len = self.span_count();
-        if dist_ptr.is_null() {
+        if unlikely(dist_ptr.is_null()) {
             dist_len = 0;
         }
-        return unsafe { slice::from_raw_parts_mut(dist_ptr, dist_len) };
+        unsafe { raw::slice_mut(dist_ptr, dist_len) }
     }
 
     #[inline]
     pub fn areas(&self) -> &[u8] {
-        return unsafe { slice::from_raw_parts(self.areas, self.span_count()) };
+        unsafe { raw::slice(self.areas, self.span_count()) }
     }
 
     #[inline]
     pub fn areas_mut(&mut self) -> &mut [u8] {
-        return unsafe { slice::from_raw_parts_mut(self.areas, self.span_count()) };
+        unsafe { raw::slice_mut(self.areas, self.span_count()) }
     }
 }
 
 impl Debug for RcCompactHeightfield {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -1045,32 +1050,36 @@ impl RcHeightfieldLayer {
 
     #[inline]
     pub fn heights(&self) -> &[u8] {
-        return unsafe { slice::from_raw_parts(self.heights, (self.width * self.height) as usize) };
+        unsafe { raw::slice(self.heights, (self.width * self.height) as usize) }
     }
 
     #[inline]
     pub fn heights_mut(&mut self) -> &mut [u8] {
-        return unsafe { slice::from_raw_parts_mut(self.heights, (self.width * self.height) as usize) };
+        unsafe { raw::slice_mut(self.heights, (self.width * self.height) as usize) }
     }
 
     #[inline]
     pub fn areas(&self) -> &[u8] {
-        return unsafe { slice::from_raw_parts(self.areas, self.height as usize) };
+        let len = (self.width * self.height) as usize;
+        unsafe { raw::slice(self.areas, len) }
     }
 
     #[inline]
     pub fn areas_mut(&mut self) -> &mut [u8] {
-        return unsafe { slice::from_raw_parts_mut(self.areas, self.height as usize) };
+        let len = (self.width * self.height) as usize;
+        unsafe { raw::slice_mut(self.areas, len) }
     }
 
     #[inline]
     pub fn cons(&self) -> &[u8] {
-        return unsafe { slice::from_raw_parts(self.cons, self.height as usize) };
+        let len = (self.width * self.height) as usize;
+        unsafe { raw::slice(self.cons, len) }
     }
 
     #[inline]
     pub fn cons_mut(&mut self) -> &mut [u8] {
-        return unsafe { slice::from_raw_parts_mut(self.cons, self.height as usize) };
+        let len = (self.width * self.height) as usize;
+        unsafe { raw::slice_mut(self.cons, len) }
     }
 }
 
@@ -1093,7 +1102,7 @@ const_assert_eq!(mem::size_of::<CxxRcHeightfieldLayerSet>(), 8);
 
 unsafe impl ExternType for CxxRcHeightfieldLayerSet {
     type Id = type_id!("rcHeightfieldLayerSet");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcHeightfieldLayerSet(*mut ffi::rcHeightfieldLayerSet);
@@ -1103,14 +1112,14 @@ impl Deref for RcHeightfieldLayerSet {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcHeightfieldLayerSet {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -1120,16 +1129,12 @@ impl Drop for RcHeightfieldLayerSet {
     }
 }
 
-impl Default for RcHeightfieldLayerSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcHeightfieldLayerSet {
     #[inline]
-    pub fn new() -> RcHeightfieldLayerSet {
-        RcHeightfieldLayerSet(unsafe { ffi::rcAllocHeightfieldLayerSet() })
+    fn alloc() -> RcHeightfieldLayerSet {
+        let ptr = unsafe { ffi::rcAllocHeightfieldLayerSet() };
+        assert!(!ptr.is_null(), "rcHeightfieldLayerSet allocation failed");
+        RcHeightfieldLayerSet(ptr)
     }
 
     #[inline]
@@ -1154,23 +1159,23 @@ impl RcHeightfieldLayerSet {
 
     #[inline]
     pub fn layers(&self) -> &[RcHeightfieldLayer] {
-        return unsafe { slice::from_raw_parts(self.layers, self.nlayers()) };
+        unsafe { raw::slice(self.layers, self.nlayers()) }
     }
 
     #[inline]
     pub fn layers_mut(&mut self) -> &mut [RcHeightfieldLayer] {
-        return unsafe { slice::from_raw_parts_mut(self.layers, self.nlayers()) };
+        unsafe { raw::slice_mut(self.layers, self.nlayers()) }
     }
 
     #[inline]
     pub fn nlayers(&self) -> usize {
-        return self.inner().nlayers as usize;
+        self.inner().nlayers as usize
     }
 }
 
 impl Debug for RcHeightfieldLayerSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -1208,12 +1213,12 @@ impl RcContour {
 
     #[inline]
     pub fn verts(&self) -> &[[i32; 4]] {
-        return unsafe { slice::from_raw_parts(self.verts, self.nverts()) };
+        unsafe { raw::slice(self.verts, self.nverts()) }
     }
 
     #[inline]
     pub fn verts_mut(&mut self) -> &mut [[i32; 4]] {
-        return unsafe { slice::from_raw_parts_mut(self.verts, self.nverts()) };
+        unsafe { raw::slice_mut(self.verts, self.nverts()) }
     }
 
     #[inline]
@@ -1223,12 +1228,12 @@ impl RcContour {
 
     #[inline]
     pub fn rverts(&self) -> &[[i32; 4]] {
-        return unsafe { slice::from_raw_parts(self.rverts, self.nrverts()) };
+        unsafe { raw::slice(self.rverts, self.nrverts()) }
     }
 
     #[inline]
     pub fn rverts_mut(&mut self) -> &mut [[i32; 4]] {
-        return unsafe { slice::from_raw_parts_mut(self.rverts, self.nrverts()) };
+        unsafe { raw::slice_mut(self.rverts, self.nrverts()) }
     }
 }
 
@@ -1259,7 +1264,7 @@ const_assert_eq!(mem::size_of::<CxxRcContourSet>(), 56);
 
 unsafe impl ExternType for CxxRcContourSet {
     type Id = type_id!("rcContourSet");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcContourSet(*mut ffi::rcContourSet);
@@ -1269,14 +1274,14 @@ impl Deref for RcContourSet {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcContourSet {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -1286,16 +1291,12 @@ impl Drop for RcContourSet {
     }
 }
 
-impl Default for RcContourSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcContourSet {
     #[inline]
-    pub fn new() -> RcContourSet {
-        RcContourSet(unsafe { ffi::rcAllocContourSet() })
+    fn alloc() -> RcContourSet {
+        let ptr = unsafe { ffi::rcAllocContourSet() };
+        assert!(!ptr.is_null(), "rcContourSet allocation failed");
+        RcContourSet(ptr)
     }
 
     #[inline]
@@ -1320,23 +1321,23 @@ impl RcContourSet {
 
     #[inline]
     pub fn conts(&self) -> &[RcContour] {
-        return unsafe { slice::from_raw_parts(self.inner().conts, self.nconts()) };
+        unsafe { raw::slice(self.inner().conts, self.nconts()) }
     }
 
     #[inline]
     pub fn conts_mut(&mut self) -> &mut [RcContour] {
-        return unsafe { slice::from_raw_parts_mut(self.inner_mut().conts, self.nconts()) };
+        unsafe { raw::slice_mut(self.inner_mut().conts, self.nconts()) }
     }
 
     #[inline]
     pub fn nconts(&self) -> usize {
-        return self.inner().nconts as usize;
+        self.inner().nconts as usize
     }
 }
 
 impl Debug for RcContourSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -1372,7 +1373,7 @@ const_assert_eq!(mem::size_of::<CxxRcPolyMesh>(), 76);
 
 unsafe impl ExternType for CxxRcPolyMesh {
     type Id = type_id!("rcPolyMesh");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcPolyMesh(*mut ffi::rcPolyMesh);
@@ -1382,14 +1383,14 @@ impl Deref for RcPolyMesh {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcPolyMesh {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -1399,16 +1400,12 @@ impl Drop for RcPolyMesh {
     }
 }
 
-impl Default for RcPolyMesh {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcPolyMesh {
     #[inline]
-    pub fn new() -> RcPolyMesh {
-        RcPolyMesh(unsafe { ffi::rcAllocPolyMesh() })
+    fn alloc() -> RcPolyMesh {
+        let ptr = unsafe { ffi::rcAllocPolyMesh() };
+        assert!(!ptr.is_null(), "rcPolyMesh allocation failed");
+        RcPolyMesh(ptr)
     }
 
     #[inline]
@@ -1433,52 +1430,52 @@ impl RcPolyMesh {
 
     #[inline]
     pub fn verts(&self) -> &[[u16; 3]] {
-        return unsafe { slice::from_raw_parts(self.verts, self.nverts()) };
+        unsafe { raw::slice(self.verts, self.nverts()) }
     }
 
     #[inline]
     pub fn verts_mut(&mut self) -> &mut [[u16; 3]] {
-        return unsafe { slice::from_raw_parts_mut(self.verts, self.nverts()) };
+        unsafe { raw::slice_mut(self.verts, self.nverts()) }
     }
 
     #[inline]
     pub fn polys(&self) -> &[u16] {
-        return unsafe { slice::from_raw_parts(self.polys, self.npolys() * 2 * self.nvp()) };
+        unsafe { raw::slice(self.polys, self.npolys() * 2 * self.nvp()) }
     }
 
     #[inline]
     pub fn polys_mut(&mut self) -> &mut [u16] {
-        return unsafe { slice::from_raw_parts_mut(self.polys, self.npolys() * 2 * self.nvp()) };
+        unsafe { raw::slice_mut(self.polys, self.npolys() * 2 * self.nvp()) }
     }
 
     #[inline]
     pub fn regs(&self) -> &[u16] {
-        return unsafe { slice::from_raw_parts(self.regs, self.npolys()) };
+        unsafe { raw::slice(self.regs, self.npolys()) }
     }
 
     #[inline]
     pub fn regs_mut(&mut self) -> &mut [u16] {
-        return unsafe { slice::from_raw_parts_mut(self.regs, self.npolys()) };
+        unsafe { raw::slice_mut(self.regs, self.npolys()) }
     }
 
     #[inline]
     pub fn flags(&self) -> &[u16] {
-        return unsafe { slice::from_raw_parts(self.flags, self.npolys()) };
+        unsafe { raw::slice(self.flags, self.npolys()) }
     }
 
     #[inline]
     pub fn flags_mut(&mut self) -> &mut [u16] {
-        return unsafe { slice::from_raw_parts_mut(self.flags, self.npolys()) };
+        unsafe { raw::slice_mut(self.flags, self.npolys()) }
     }
 
     #[inline]
     pub fn areas(&self) -> &[u8] {
-        return unsafe { slice::from_raw_parts(self.areas, self.npolys()) };
+        unsafe { raw::slice(self.areas, self.npolys()) }
     }
 
     #[inline]
     pub fn areas_mut(&mut self) -> &mut [u8] {
-        return unsafe { slice::from_raw_parts_mut(self.areas, self.npolys()) };
+        unsafe { raw::slice_mut(self.areas, self.npolys()) }
     }
 
     #[inline]
@@ -1504,7 +1501,7 @@ impl RcPolyMesh {
 
 impl Debug for RcPolyMesh {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -1531,7 +1528,7 @@ const_assert_eq!(mem::size_of::<CxxRcPolyMeshDetail>(), 24);
 
 unsafe impl ExternType for CxxRcPolyMeshDetail {
     type Id = type_id!("rcPolyMeshDetail");
-    type Kind = cxx::kind::Trivial;
+    type Kind = cxx::kind::Opaque;
 }
 
 pub struct RcPolyMeshDetail(*mut ffi::rcPolyMeshDetail);
@@ -1541,14 +1538,14 @@ impl Deref for RcPolyMeshDetail {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        return self.inner();
+        self.inner()
     }
 }
 
 impl DerefMut for RcPolyMeshDetail {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return self.inner_mut().get_mut();
+        self.inner_mut().get_mut()
     }
 }
 
@@ -1558,16 +1555,12 @@ impl Drop for RcPolyMeshDetail {
     }
 }
 
-impl Default for RcPolyMeshDetail {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RcPolyMeshDetail {
     #[inline]
-    pub fn new() -> RcPolyMeshDetail {
-        RcPolyMeshDetail(unsafe { ffi::rcAllocPolyMeshDetail() })
+    fn alloc() -> RcPolyMeshDetail {
+        let ptr = unsafe { ffi::rcAllocPolyMeshDetail() };
+        assert!(!ptr.is_null(), "rcPolyMeshDetail allocation failed");
+        RcPolyMeshDetail(ptr)
     }
 
     #[inline]
@@ -1592,32 +1585,32 @@ impl RcPolyMeshDetail {
 
     #[inline]
     pub fn meshes(&self) -> &[[u32; 4]] {
-        return unsafe { slice::from_raw_parts(self.meshes, self.nmeshes()) };
+        unsafe { raw::slice(self.meshes, self.nmeshes()) }
     }
 
     #[inline]
     pub fn meshes_mut(&mut self) -> &mut [[u32; 4]] {
-        return unsafe { slice::from_raw_parts_mut(self.meshes, self.nmeshes()) };
+        unsafe { raw::slice_mut(self.meshes, self.nmeshes()) }
     }
 
     #[inline]
     pub fn verts(&self) -> &[[f32; 3]] {
-        return unsafe { slice::from_raw_parts(self.verts, self.nverts()) };
+        unsafe { raw::slice(self.verts, self.nverts()) }
     }
 
     #[inline]
     pub fn verts_mut(&mut self) -> &mut [[f32; 3]] {
-        return unsafe { slice::from_raw_parts_mut(self.verts, self.nverts()) };
+        unsafe { raw::slice_mut(self.verts, self.nverts()) }
     }
 
     #[inline]
     pub fn tris(&self) -> &[[u8; 4]] {
-        return unsafe { slice::from_raw_parts(self.tris, self.ntris()) };
+        unsafe { raw::slice(self.tris, self.ntris()) }
     }
 
     #[inline]
     pub fn tris_mut(&mut self) -> &mut [[u8; 4]] {
-        return unsafe { slice::from_raw_parts_mut(self.tris, self.ntris()) };
+        unsafe { raw::slice_mut(self.tris, self.ntris()) }
     }
 
     #[inline]
@@ -1638,7 +1631,7 @@ impl RcPolyMeshDetail {
 
 impl Debug for RcPolyMeshDetail {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        return self.inner().fmt(f);
+        self.inner().fmt(f)
     }
 }
 
@@ -1648,6 +1641,9 @@ impl Debug for RcPolyMeshDetail {
 
 #[inline]
 pub fn rc_calc_bounds(verts: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    if verts.is_empty() {
+        return ([0.0; 3], [0.0; 3]);
+    }
     let mut min_bounds = [0.0; 3];
     let mut max_bounds = [0.0; 3];
     unsafe {
@@ -1663,6 +1659,9 @@ pub fn rc_calc_bounds(verts: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
 
 #[inline]
 pub fn rc_calc_grid_size(min_bounds: &[f32; 3], max_bounds: &[f32; 3], cell_size: f32) -> (i32, i32) {
+    if !cell_size.is_finite() || cell_size <= 0.0 {
+        return (0, 0);
+    }
     let mut size_x = 0;
     let mut size_z = 0;
     unsafe {
@@ -1680,14 +1679,14 @@ pub fn rc_calc_grid_size(min_bounds: &[f32; 3], max_bounds: &[f32; 3], cell_size
 #[inline]
 pub fn rc_create_heightfield(
     context: &mut RcContext,
-    heightfield: &mut RcHeightfield,
     size_x: i32,
     size_z: i32,
     min_bounds: &[f32; 3],
     max_bounds: &[f32; 3],
     cell_size: f32,
     cell_height: f32,
-) -> RNResult<()> {
+) -> RNResult<RcHeightfield> {
+    let mut heightfield = RcHeightfield::alloc();
     let res = unsafe {
         ffi::rcCreateHeightfield(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -1700,11 +1699,8 @@ pub fn rc_create_heightfield(
             cell_height,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(heightfield)
 }
 
 #[inline]
@@ -1768,6 +1764,12 @@ pub fn rc_add_span(
     area_id: u8,
     flag_merge_threshold: i32,
 ) -> RNResult<()> {
+    if unlikely(x < 0 || z < 0 || x >= heightfield.width() || z >= heightfield.height()) {
+        return Err(RNError::InvalidParam);
+    }
+    if unlikely(span_min > span_max || span_max as u32 > RC_SPAN_MAX_HEIGHT || area_id > RC_WALKABLE_AREA) {
+        return Err(RNError::InvalidParam);
+    }
     let res = unsafe {
         ffi::rcAddSpan(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -1780,11 +1782,7 @@ pub fn rc_add_span(
             flag_merge_threshold,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -1808,11 +1806,10 @@ pub fn rc_rasterize_triangle(
             flag_merge_threshold,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
+    if unlikely(!res) {
+        return Err(RNError::OutOfMemory);
     }
+    Ok(())
 }
 
 #[inline]
@@ -1823,7 +1820,7 @@ pub fn rc_rasterize_triangles_1(
     tri_area_ids: &[u8],
     heightfield: &mut RcHeightfield,
     flag_merge_threshold: i32,
-) -> RNResult<bool> {
+) -> RNResult<()> {
     if tri_area_ids.len() < tris.len() {
         return Err(RNError::InvalidParam);
     }
@@ -1839,7 +1836,10 @@ pub fn rc_rasterize_triangles_1(
             flag_merge_threshold,
         )
     };
-    Ok(res)
+    if !res {
+        return Err(RNError::OutOfMemory);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1850,7 +1850,7 @@ pub fn rc_rasterize_triangles_2(
     tri_area_ids: &[u8],
     heightfield: &mut RcHeightfield,
     flag_merge_threshold: i32,
-) -> RNResult<bool> {
+) -> RNResult<()> {
     if tri_area_ids.len() < tris.len() {
         return Err(RNError::InvalidParam);
     }
@@ -1866,7 +1866,10 @@ pub fn rc_rasterize_triangles_2(
             flag_merge_threshold,
         )
     };
-    Ok(res)
+    if !res {
+        return Err(RNError::OutOfMemory);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1876,8 +1879,9 @@ pub fn rc_rasterize_triangles_3(
     tri_area_ids: &[u8],
     heightfield: &mut RcHeightfield,
     flag_merge_threshold: i32,
-) -> RNResult<bool> {
-    if tri_area_ids.len() < verts.len() {
+) -> RNResult<()> {
+    let expected_verts = tri_area_ids.len().checked_mul(3).ok_or(RNError::InvalidParam)?;
+    if verts.len() < expected_verts {
         return Err(RNError::InvalidParam);
     }
     let res = unsafe {
@@ -1890,7 +1894,10 @@ pub fn rc_rasterize_triangles_3(
             flag_merge_threshold,
         )
     };
-    Ok(res)
+    if !res {
+        return Err(RNError::OutOfMemory);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1942,9 +1949,7 @@ pub fn rc_filter_walkable_low_height_spans(
 
 #[inline]
 pub fn rc_get_height_field_span_count(context: &mut RcContext, heightfield: &RcHeightfield) -> i32 {
-    unsafe {
-        return ffi::rcGetHeightFieldSpanCount(context.0.pin_mut().get_unchecked_mut() as *mut _, heightfield.inner());
-    }
+    unsafe { ffi::rcGetHeightFieldSpanCount(context.0.pin_mut().get_unchecked_mut() as *mut _, heightfield.inner()) }
 }
 
 #[inline]
@@ -1953,8 +1958,11 @@ pub fn rc_build_compact_heightfield(
     walkable_height: i32,
     walkable_climb: i32,
     heightfield: &RcHeightfield,
-    compact_heightfield: &mut RcCompactHeightfield,
-) -> RNResult<()> {
+) -> RNResult<RcCompactHeightfield> {
+    if walkable_height < 0 || walkable_climb < 0 {
+        return Err(RNError::InvalidParam);
+    }
+    let mut compact_heightfield = RcCompactHeightfield::alloc();
     let res = unsafe {
         ffi::rcBuildCompactHeightfield(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -1964,11 +1972,8 @@ pub fn rc_build_compact_heightfield(
             compact_heightfield.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(compact_heightfield)
 }
 
 #[inline]
@@ -1977,6 +1982,9 @@ pub fn rc_erode_walkable_area(
     erosion_radius: i32,
     compact_heightfield: &mut RcCompactHeightfield,
 ) -> RNResult<()> {
+    if erosion_radius < 0 {
+        return Err(RNError::InvalidParam);
+    }
     let res = unsafe {
         ffi::rcErodeWalkableArea(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -1984,11 +1992,7 @@ pub fn rc_erode_walkable_area(
             compact_heightfield.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2002,11 +2006,7 @@ pub fn rc_median_filter_walkable_area(
             compact_heightfield.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2035,8 +2035,16 @@ pub fn rc_offset_poly(
     offset: f32,
     out_verts: &mut [[f32; 3]],
     max_out_verts: i32,
-) -> i32 {
-    unsafe {
+) -> RNResult<i32> {
+    if unlikely(
+        num_verts < 0
+            || num_verts as usize > verts.len()
+            || max_out_verts < 0
+            || max_out_verts as usize > out_verts.len(),
+    ) {
+        return Err(RNError::InvalidParam);
+    }
+    let count = unsafe {
         ffi::rcOffsetPoly(
             verts.as_ptr() as *const f32,
             num_verts,
@@ -2044,6 +2052,16 @@ pub fn rc_offset_poly(
             out_verts.as_mut_ptr() as *mut f32,
             max_out_verts,
         )
+    };
+    if unlikely(count < 0) {
+        Err(RNError::Failed)
+    } else if unlikely(count == 0 && num_verts > 0) {
+        // C++ `rcOffsetPoly` returns 0 only when the output buffer runs out of
+        // space mid-expansion, so a zero count with non-zero input is an
+        // unreadable "buffer too small" result, distinguishable only here.
+        Err(RNError::BufferTooSmall)
+    } else {
+        Ok(count)
     }
 }
 
@@ -2056,6 +2074,9 @@ pub fn rc_mark_convex_poly_area(
     area_id: u8,
     compact_heightfield: &mut RcCompactHeightfield,
 ) {
+    if unlikely(verts.is_empty()) {
+        return;
+    }
     unsafe {
         ffi::rcMarkConvexPolyArea(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2093,11 +2114,7 @@ pub fn rc_mark_cylinder_area(
 #[inline]
 pub fn rc_build_distance_field(context: &mut RcContext, chf: &mut RcCompactHeightfield) -> RNResult<()> {
     let res = unsafe { ffi::rcBuildDistanceField(context.0.pin_mut().get_unchecked_mut() as *mut _, chf.inner_mut()) };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2117,11 +2134,7 @@ pub fn rc_build_regions(
             merge_region_area,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2139,11 +2152,7 @@ pub fn rc_build_layer_regions(
             min_region_area,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2163,11 +2172,7 @@ pub fn rc_build_regions_monotone(
             merge_region_area,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()
 }
 
 #[inline]
@@ -2176,8 +2181,8 @@ pub fn rc_build_heightfield_layers(
     chf: &RcCompactHeightfield,
     border_size: i32,
     walkable_height: i32,
-    lset: &mut RcHeightfieldLayerSet,
-) -> RNResult<()> {
+) -> RNResult<RcHeightfieldLayerSet> {
+    let mut lset = RcHeightfieldLayerSet::alloc();
     let res = unsafe {
         ffi::rcBuildHeightfieldLayers(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2187,11 +2192,8 @@ pub fn rc_build_heightfield_layers(
             lset.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(lset)
 }
 
 #[inline]
@@ -2200,9 +2202,9 @@ pub fn rc_build_contours(
     chf: &RcCompactHeightfield,
     max_error: f32,
     max_edge_len: i32,
-    cset: &mut RcContourSet,
     build_flags: RcBuildContoursFlags,
-) -> RNResult<()> {
+) -> RNResult<RcContourSet> {
+    let mut cset = RcContourSet::alloc();
     let res = unsafe {
         ffi::rcBuildContours(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2213,20 +2215,16 @@ pub fn rc_build_contours(
             build_flags.repr,
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(cset)
 }
 
 #[inline]
-pub fn rc_build_poly_mesh(
-    context: &mut RcContext,
-    cset: &RcContourSet,
-    nvp: i32,
-    mesh: &mut RcPolyMesh,
-) -> RNResult<()> {
+pub fn rc_build_poly_mesh(context: &mut RcContext, cset: &RcContourSet, nvp: i32) -> RNResult<RcPolyMesh> {
+    if nvp < 3 {
+        return Err(RNError::InvalidParam);
+    }
+    let mut mesh = RcPolyMesh::alloc();
     let res = unsafe {
         ffi::rcBuildPolyMesh(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2235,24 +2233,24 @@ pub fn rc_build_poly_mesh(
             mesh.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(mesh)
 }
 
 #[inline]
-pub fn rc_merge_poly_meshes(context: &mut RcContext, meshes: &[&RcPolyMesh], mesh: &mut RcPolyMesh) -> bool {
+pub fn rc_merge_poly_meshes(context: &mut RcContext, meshes: &[&RcPolyMesh]) -> RNResult<RcPolyMesh> {
+    let mut mesh = RcPolyMesh::alloc();
     let tmp_meshes: Vec<_> = meshes.iter().map(|m| m.as_ptr()).collect();
-    unsafe {
-        return ffi::rcMergePolyMeshes(
+    let res = unsafe {
+        ffi::rcMergePolyMeshes(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
             tmp_meshes.as_ptr(),
             meshes.len() as i32,
             mesh.inner_mut(),
-        );
-    }
+        )
+    };
+    res.to_rn_res()?;
+    Ok(mesh)
 }
 
 #[inline]
@@ -2262,8 +2260,8 @@ pub fn rc_build_poly_mesh_detail(
     chf: &RcCompactHeightfield,
     sample_dist: f32,
     sample_max_error: f32,
-    dmesh: &mut RcPolyMeshDetail,
-) -> RNResult<()> {
+) -> RNResult<RcPolyMeshDetail> {
+    let mut dmesh = RcPolyMeshDetail::alloc();
     let res = unsafe {
         ffi::rcBuildPolyMeshDetail(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2274,15 +2272,13 @@ pub fn rc_build_poly_mesh_detail(
             dmesh.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(dmesh)
 }
 
 #[inline]
-pub fn rc_copy_poly_mesh(context: &mut RcContext, src: &RcPolyMesh, dst: &mut RcPolyMesh) -> RNResult<()> {
+pub fn rc_copy_poly_mesh(context: &mut RcContext, src: &RcPolyMesh) -> RNResult<RcPolyMesh> {
+    let mut dst = RcPolyMesh::alloc();
     let res = unsafe {
         ffi::rcCopyPolyMesh(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
@@ -2290,26 +2286,22 @@ pub fn rc_copy_poly_mesh(context: &mut RcContext, src: &RcPolyMesh, dst: &mut Rc
             dst.inner_mut(),
         )
     };
-    if res {
-        Ok(())
-    } else {
-        Err(RNError::Failed)
-    }
+    res.to_rn_res()?;
+    Ok(dst)
 }
 
 #[inline]
-pub fn rc_merge_poly_mesh_details(
-    context: &mut RcContext,
-    meshes: &[&RcPolyMeshDetail],
-    mesh: &mut RcPolyMeshDetail,
-) -> bool {
+pub fn rc_merge_poly_mesh_details(context: &mut RcContext, meshes: &[&RcPolyMeshDetail]) -> RNResult<RcPolyMeshDetail> {
+    let mut mesh = RcPolyMeshDetail::alloc();
     let tmp_meshes: Vec<_> = meshes.iter().map(|m| m.as_ptr()).collect();
-    unsafe {
-        return ffi::rcMergePolyMeshDetails(
+    let res = unsafe {
+        ffi::rcMergePolyMeshDetails(
             context.0.pin_mut().get_unchecked_mut() as *mut _,
             tmp_meshes.as_ptr(),
             meshes.len() as i32,
             mesh.inner_mut(),
-        );
-    }
+        )
+    };
+    res.to_rn_res()?;
+    Ok(mesh)
 }
