@@ -1,11 +1,16 @@
+#![allow(clippy::too_many_arguments)]
+
 use cxx::{type_id, ExternType};
 use static_assertions::const_assert_eq;
+use std::fmt::{self, Formatter};
 use std::ptr;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::{mem, pin::Pin};
 
-use crate::detour::base::DtAABB;
-use crate::detour::mesh::{DtMeshTile, DtNavMesh, DtPoly, DtPolyRef, DT_MAX_AREAS};
-use crate::error::RNResult;
+use crate::detour::base::{DtQueryStatus, DtSegment};
+use crate::detour::mesh::{DtMeshTile, DtNavMesh, DtNavMeshInner, DtPoly, DtPolyRef, DT_MAX_AREAS};
+use crate::error::{RNError, RNResult};
 
 #[cxx::bridge]
 pub(crate) mod ffi {
@@ -34,7 +39,7 @@ pub(crate) mod ffi {
         type dtStraightPathOptions;
         type dtFindPathOptions;
 
-        type dtStatus = crate::detour::base::ffi::dtStatus;
+        type dtStatus = crate::detour::base::inner::DtStatus;
         type dtPolyRef = crate::detour::mesh::ffi::dtPolyRef;
         type dtPoly = crate::detour::mesh::ffi::dtPoly;
         type dtMeshTile = crate::detour::mesh::ffi::dtMeshTile;
@@ -62,7 +67,7 @@ pub(crate) mod ffi {
             nextPoly: *const dtPoly,
         ) -> f32;
 
-        type dtRaycastHit = crate::detour::query::DtRaycastHit;
+        type dtRaycastHit = crate::detour::query::inner::DtRaycastHitInner;
 
         type dtNavMeshQuery;
         pub fn dtAllocNavMeshQuery() -> *mut dtNavMeshQuery;
@@ -271,7 +276,8 @@ pub(crate) mod ffi {
         pub unsafe fn dtnmq_findRandomPoint(
             query: &dtNavMeshQuery,
             filter: *const dtQueryFilter,
-            frand: unsafe extern "C" fn() -> f32,
+            frand: fn(usize) -> f32,
+            ctx: usize,
             randomRef: *mut dtPolyRef,
             randomPt: *mut f32,
         ) -> dtStatus;
@@ -281,7 +287,8 @@ pub(crate) mod ffi {
             centerPos: *const f32,
             maxRadius: f32,
             filter: *const dtQueryFilter,
-            frand: unsafe extern "C" fn() -> f32,
+            frand: fn(usize) -> f32,
+            ctx: usize,
             randomRef: *mut dtPolyRef,
             randomPt: *mut f32,
         ) -> dtStatus;
@@ -299,6 +306,9 @@ pub const DT_STRAIGHTPATH_AREA_CROSSINGS: DtStraightPathOptions =
     ffi::dtStraightPathOptions::DT_STRAIGHTPATH_AREA_CROSSINGS.repr;
 pub const DT_STRAIGHTPATH_ALL_CROSSINGS: DtStraightPathOptions =
     ffi::dtStraightPathOptions::DT_STRAIGHTPATH_ALL_CROSSINGS.repr;
+
+pub type DtRaycastOptions = u32;
+pub const DT_RAYCAST_USE_COSTS: DtRaycastOptions = 0x01;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -328,7 +338,7 @@ impl Default for DtQueryFilter {
 
 impl DtQueryFilter {
     #[inline]
-    pub fn pass_filter(&self, re: DtPolyRef, tile: DtMeshTile, poly: &DtPoly) -> bool {
+    pub fn pass_filter(&self, re: DtPolyRef, tile: &DtMeshTile, poly: &DtPoly) -> bool {
         unsafe { ffi::dtqf_passFilter(self, re, tile.as_ptr(), poly) }
     }
 
@@ -366,125 +376,188 @@ impl DtQueryFilter {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone)]
-pub struct DtRaycastHit {
-    pub t: f32,
-    pub hit_normal: [f32; 3],
-    pub hit_edge_index: i32,
-    path: *mut DtPolyRef,
-    path_count: i32,
-    pub max_path: i32,
-    pub path_cost: f32,
-}
+mod inner {
+    use super::*;
+    use cxx::type_id;
+    use static_assertions::const_assert_eq;
+    use std::{mem, ptr};
 
-#[cfg(target_pointer_width = "64")]
-const_assert_eq!(mem::size_of::<DtRaycastHit>(), 48);
+    #[repr(C)]
+    #[derive(Debug, Clone)]
+    pub struct DtRaycastHitInner {
+        pub t: f32,
+        pub hit_normal: [f32; 3],
+        pub hit_edge_index: i32,
+        pub(super) path: *mut DtPolyRef,
+        pub(super) path_count: i32,
+        pub max_path: i32,
+        pub path_cost: f32,
+    }
 
-#[cfg(target_pointer_width = "32")]
-const_assert_eq!(mem::size_of::<DtRaycastHit>(), 36);
+    #[cfg(target_pointer_width = "64")]
+    const_assert_eq!(mem::size_of::<DtRaycastHitInner>(), 48);
 
-unsafe impl ExternType for DtRaycastHit {
-    type Id = type_id!("dtRaycastHit");
-    type Kind = cxx::kind::Trivial;
-}
+    #[cfg(target_pointer_width = "32")]
+    const_assert_eq!(mem::size_of::<DtRaycastHitInner>(), 36);
 
-impl Default for DtRaycastHit {
-    #[inline]
-    fn default() -> DtRaycastHit {
-        DtRaycastHit {
-            t: 0.0,
-            hit_normal: [0.0; 3],
-            hit_edge_index: 0,
-            path: ptr::null_mut(),
-            path_count: 0,
-            max_path: 0,
-            path_cost: 0.0,
+    unsafe impl ExternType for DtRaycastHitInner {
+        type Id = type_id!("dtRaycastHit");
+        type Kind = cxx::kind::Trivial;
+    }
+
+    impl Default for DtRaycastHitInner {
+        #[inline]
+        fn default() -> DtRaycastHitInner {
+            DtRaycastHitInner {
+                t: 0.0,
+                hit_normal: [0.0; 3],
+                hit_edge_index: 0,
+                path: ptr::null_mut(),
+                path_count: 0,
+                max_path: 0,
+                path_cost: 0.0,
+            }
         }
     }
 }
 
-impl DtRaycastHit {
-    #[inline]
-    pub fn path(&self) -> &[DtPolyRef] {
-        return unsafe { std::slice::from_raw_parts(self.path, self.path_count as usize) };
-    }
+#[derive(Debug, Clone)]
+pub struct DtRaycastHit {
+    pub status: DtQueryStatus,
+    pub t: f32,
+    pub hit_normal: [f32; 3],
+    pub hit_edge_index: i32,
+    pub path_cost: f32,
+    pub path_count: usize,
+}
 
-    #[inline]
-    pub fn path_mut(&mut self) -> &mut [DtPolyRef] {
-        return unsafe { std::slice::from_raw_parts_mut(self.path, self.path_count as usize) };
-    }
+enum SlicedFilterInner {
+    Box(Box<DtQueryFilter>),
+    Rc(Rc<DtQueryFilter>),
+    Arc(Arc<DtQueryFilter>),
+    Static(&'static DtQueryFilter),
+}
 
+pub struct DtSlicedQueryFilter(SlicedFilterInner);
+
+impl DtSlicedQueryFilter {
     #[inline]
-    pub fn path_count(&self) -> i32 {
-        self.path_count
+    fn as_ptr(&self) -> *const DtQueryFilter {
+        match &self.0 {
+            SlicedFilterInner::Box(f) => f.as_ref() as *const DtQueryFilter,
+            SlicedFilterInner::Rc(f) => Rc::as_ptr(f),
+            SlicedFilterInner::Arc(f) => Arc::as_ptr(f),
+            SlicedFilterInner::Static(f) => *f as *const DtQueryFilter,
+        }
     }
 }
 
-#[derive(Debug)]
-pub struct DtNavMeshQuery(*mut ffi::dtNavMeshQuery);
+impl From<DtQueryFilter> for DtSlicedQueryFilter {
+    #[inline]
+    fn from(filter: DtQueryFilter) -> Self {
+        Self(SlicedFilterInner::Box(Box::new(filter)))
+    }
+}
+
+impl From<Box<DtQueryFilter>> for DtSlicedQueryFilter {
+    #[inline]
+    fn from(filter: Box<DtQueryFilter>) -> Self {
+        Self(SlicedFilterInner::Box(filter))
+    }
+}
+
+impl From<Rc<DtQueryFilter>> for DtSlicedQueryFilter {
+    #[inline]
+    fn from(filter: Rc<DtQueryFilter>) -> Self {
+        Self(SlicedFilterInner::Rc(filter))
+    }
+}
+
+impl From<Arc<DtQueryFilter>> for DtSlicedQueryFilter {
+    #[inline]
+    fn from(filter: Arc<DtQueryFilter>) -> Self {
+        Self(SlicedFilterInner::Arc(filter))
+    }
+}
+
+impl From<&'static DtQueryFilter> for DtSlicedQueryFilter {
+    #[inline]
+    fn from(filter: &'static DtQueryFilter) -> Self {
+        Self(SlicedFilterInner::Static(filter))
+    }
+}
+
+// Long-lived query context over a navmesh (see C++ `dtNavMeshQuery`).
+// Keeps an Rc reference to DtNavMeshInner and retains the filter passed to
+// `init_sliced_find_path` so C++ `m_query.filter` never dangles.
+pub struct DtNavMeshQuery {
+    ptr: *mut ffi::dtNavMeshQuery,
+    _nav: Rc<DtNavMeshInner>,
+    sliced_filter: Option<DtSlicedQueryFilter>,
+}
+
+impl fmt::Debug for DtNavMeshQuery {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DtNavMeshQuery").field(&self.ptr).finish()
+    }
+}
 
 impl Drop for DtNavMeshQuery {
     fn drop(&mut self) {
-        unsafe { ffi::dtFreeNavMeshQuery(self.0) };
-    }
-}
-
-impl Default for DtNavMeshQuery {
-    fn default() -> Self {
-        Self::new()
+        unsafe { ffi::dtFreeNavMeshQuery(self.ptr) };
     }
 }
 
 impl DtNavMeshQuery {
     #[inline]
-    pub fn new() -> DtNavMeshQuery {
-        DtNavMeshQuery(ffi::dtAllocNavMeshQuery())
+    pub fn new(nav: &DtNavMesh, max_nodes: usize) -> RNResult<DtNavMeshQuery> {
+        if max_nodes == 0 || max_nodes > 65535 {
+            return Err(RNError::InvalidParam);
+        }
+        let ptr = ffi::dtAllocNavMeshQuery();
+        if ptr.is_null() {
+            return Err(RNError::OutOfMemory);
+        }
+        let mut query = DtNavMeshQuery {
+            ptr,
+            _nav: nav.shared(),
+            sliced_filter: None,
+        };
+        unsafe { query.inner_mut().init(nav.as_ptr(), max_nodes as i32) }.to_result()?;
+        Ok(query)
     }
 
     #[inline]
     fn inner(&self) -> &ffi::dtNavMeshQuery {
-        unsafe { &*self.0 }
+        unsafe { &*self.ptr }
     }
 
     #[inline]
     fn inner_mut(&mut self) -> Pin<&mut ffi::dtNavMeshQuery> {
-        unsafe { Pin::new_unchecked(&mut *self.0) }
+        unsafe { Pin::new_unchecked(&mut *self.ptr) }
     }
 
     #[inline]
     pub fn as_ptr(&self) -> *const ffi::dtNavMeshQuery {
-        self.0
+        self.ptr
     }
 
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut ffi::dtNavMeshQuery {
-        self.0
-    }
-
-    #[inline]
-    pub fn init(&mut self, nav: &DtNavMesh, max_nodes: usize) -> RNResult<()> {
-        return unsafe { self.inner_mut().init(nav.as_ptr(), max_nodes as i32) }.to_result();
-    }
-
-    #[inline]
-    pub fn with_mesh(nav: &DtNavMesh, max_nodes: usize) -> RNResult<DtNavMeshQuery> {
-        let mut query = DtNavMeshQuery::new();
-        query.init(nav, max_nodes)?;
-        Ok(query)
+        self.ptr
     }
 
     pub fn find_path(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         end_ref: DtPolyRef,
         start_pos: &[f32; 3],
         end_pos: &[f32; 3],
         filter: &DtQueryFilter,
         path: &mut [DtPolyRef],
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().findPath(
                 start_ref,
                 end_ref,
@@ -496,8 +569,8 @@ impl DtNavMeshQuery {
                 path.len() as i32,
             )
         }
-        .to_result()?;
-        Ok(path_count as usize)
+        .to_query_status()?;
+        Ok((status, path_count as usize))
     }
 
     pub fn find_straight_path(
@@ -509,7 +582,7 @@ impl DtNavMeshQuery {
         straight_path_flags: Option<&mut [DtStraightPathFlags]>,
         straight_path_refs: Option<&mut [DtPolyRef]>,
         options: DtStraightPathOptions,
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut max_result = straight_path.len();
 
         let mut straight_path_flags_ptr = ptr::null_mut();
@@ -525,7 +598,7 @@ impl DtNavMeshQuery {
         }
 
         let mut straight_path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().findStraightPath(
                 start_pos.as_ptr(),
                 end_pos.as_ptr(),
@@ -539,8 +612,8 @@ impl DtNavMeshQuery {
                 options as i32,
             )
         }
-        .to_result()?;
-        Ok(straight_path_count as usize)
+        .to_query_status()?;
+        Ok((status, straight_path_count as usize))
     }
 
     pub fn init_sliced_find_path(
@@ -549,49 +622,54 @@ impl DtNavMeshQuery {
         end_ref: DtPolyRef,
         start_pos: &[f32; 3],
         end_pos: &[f32; 3],
-        filter: &DtQueryFilter,
+        filter: impl Into<DtSlicedQueryFilter>,
         any_angle: bool,
-    ) -> RNResult<()> {
+    ) -> RNResult<DtQueryStatus> {
         let mut options = 0;
         if any_angle {
             options = ffi::dtFindPathOptions::DT_FINDPATH_ANY_ANGLE.repr;
         }
-        return unsafe {
+        let filter = filter.into();
+        let filter_ptr = filter.as_ptr();
+        self.sliced_filter = Some(filter);
+        unsafe {
             self.inner_mut().initSlicedFindPath(
                 start_ref,
                 end_ref,
                 start_pos.as_ptr(),
                 end_pos.as_ptr(),
-                filter,
+                filter_ptr,
                 options,
             )
         }
-        .to_result();
+        .to_query_status()
     }
 
-    pub fn update_sliced_find_path(&mut self, max_iter: usize) -> RNResult<usize> {
+    /// Returns `Result<(status: DtQueryStatus, done_iters: usize)>`
+    pub fn update_sliced_find_path(&mut self, max_iter: usize) -> RNResult<(DtQueryStatus, usize)> {
         let mut done_iters = 0;
-        unsafe { self.inner_mut().updateSlicedFindPath(max_iter as i32, &mut done_iters) }.to_result()?;
-        Ok(done_iters as usize)
+        let max_iter = max_iter.min(i32::MAX as usize) as i32;
+        let status = unsafe { self.inner_mut().updateSlicedFindPath(max_iter, &mut done_iters) }.to_query_status()?;
+        Ok((status, done_iters as usize))
     }
 
-    pub fn finalize_sliced_find_path(&mut self, path: &mut [DtPolyRef]) -> RNResult<usize> {
+    pub fn finalize_sliced_find_path(&mut self, path: &mut [DtPolyRef]) -> RNResult<(DtQueryStatus, usize)> {
         let mut path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner_mut()
                 .finalizeSlicedFindPath(path.as_mut_ptr(), &mut path_count, path.len() as i32)
         }
-        .to_result()?;
-        Ok(path_count as usize)
+        .to_query_status()?;
+        Ok((status, path_count as usize))
     }
 
     pub fn finalize_sliced_find_path_partial(
         &mut self,
         existing: &[DtPolyRef],
         path: &mut [DtPolyRef],
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner_mut().finalizeSlicedFindPathPartial(
                 existing.as_ptr(),
                 existing.len() as i32,
@@ -600,12 +678,12 @@ impl DtNavMeshQuery {
                 path.len() as i32,
             )
         }
-        .to_result()?;
-        Ok(path_count as usize)
+        .to_query_status()?;
+        Ok((status, path_count as usize))
     }
 
     pub fn find_polys_around_circle(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         center_pos: &[f32; 3],
         radius: f32,
@@ -613,7 +691,7 @@ impl DtNavMeshQuery {
         result_ref: Option<&mut [DtPolyRef]>,
         result_parent: Option<&mut [DtPolyRef]>,
         result_cost: Option<&mut [f32]>,
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut max_result = usize::MAX;
 
         let mut result_ref_ptr = ptr::null_mut();
@@ -634,12 +712,10 @@ impl DtNavMeshQuery {
             result_cost_ptr = result_cost.as_mut_ptr();
         }
 
-        if max_result == usize::MAX {
-            return Ok(0);
-        }
+        let max_result = if max_result == usize::MAX { 0 } else { max_result };
 
         let mut result_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().findPolysAroundCircle(
                 start_ref,
                 center_pos.as_ptr(),
@@ -652,19 +728,19 @@ impl DtNavMeshQuery {
                 max_result as i32,
             )
         }
-        .to_result()?;
-        Ok(result_count as usize)
+        .to_query_status()?;
+        Ok((status, result_count as usize))
     }
 
     pub fn find_polys_around_shape(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         verts: &[[f32; 3]],
         filter: &DtQueryFilter,
         result_ref: Option<&mut [DtPolyRef]>,
         result_parent: Option<&mut [DtPolyRef]>,
         result_cost: Option<&mut [f32]>,
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut max_result = usize::MAX;
 
         let mut result_ref_ptr = ptr::null_mut();
@@ -685,12 +761,10 @@ impl DtNavMeshQuery {
             result_cost_ptr = result_cost.as_mut_ptr();
         }
 
-        if max_result == usize::MAX {
-            return Ok(0);
-        }
+        let max_result = if max_result == usize::MAX { 0 } else { max_result };
 
         let mut result_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().findPolysAroundShape(
                 start_ref,
                 verts.as_ptr() as *const _,
@@ -703,18 +777,22 @@ impl DtNavMeshQuery {
                 max_result as i32,
             )
         }
-        .to_result()?;
-        Ok(result_count as usize)
+        .to_query_status()?;
+        Ok((status, result_count as usize))
     }
 
-    pub fn get_path_from_dijkstra_search(&self, end_ref: DtPolyRef, path: &mut [DtPolyRef]) -> RNResult<usize> {
+    pub fn get_path_from_dijkstra_search(
+        &self,
+        end_ref: DtPolyRef,
+        path: &mut [DtPolyRef],
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner()
                 .getPathFromDijkstraSearch(end_ref, path.as_mut_ptr(), &mut path_count, path.len() as i32)
         }
-        .to_result()?;
-        Ok(path_count as usize)
+        .to_query_status()?;
+        Ok((status, path_count as usize))
     }
 
     /// Returns `Result<(nearest_ref: DtPolyRef, nearest_pt: [f32; 3])>`
@@ -769,9 +847,9 @@ impl DtNavMeshQuery {
         half_extents: &[f32; 3],
         filter: &DtQueryFilter,
         polys: &mut [DtPolyRef],
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut poly_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().queryPolygons(
                 center.as_ptr(),
                 half_extents.as_ptr(),
@@ -781,30 +859,30 @@ impl DtNavMeshQuery {
                 polys.len() as i32,
             )
         }
-        .to_result()?;
-        Ok(poly_count as usize)
+        .to_query_status()?;
+        Ok((status, poly_count as usize))
     }
 
     // TODO: query_polygons with dtPolyQuery
 
     pub fn find_local_neighbourhood(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         center_pos: &[f32; 3],
         radius: f32,
         filter: &DtQueryFilter,
         result_ref: &mut [DtPolyRef],
         result_parent: Option<&mut [DtPolyRef]>,
-    ) -> RNResult<usize> {
-        let mut max_result = 0;
+    ) -> RNResult<(DtQueryStatus, usize)> {
+        let mut max_result = result_ref.len();
         let mut result_parent_ptr = ptr::null_mut();
         if let Some(result_parent) = result_parent {
-            max_result = result_parent.len();
+            max_result = max_result.min(result_parent.len());
             result_parent_ptr = result_parent.as_mut_ptr();
         }
 
         let mut result_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().findLocalNeighbourhood(
                 start_ref,
                 center_pos.as_ptr(),
@@ -816,22 +894,22 @@ impl DtNavMeshQuery {
                 max_result as i32,
             )
         }
-        .to_result()?;
-        Ok(result_count as usize)
+        .to_query_status()?;
+        Ok((status, result_count as usize))
     }
 
-    /// Returns `Result<(result_pos: [f32; 3], visited_count: usize)>`
+    /// Returns `Result<(status: DtQueryStatus, result_pos: [f32; 3], visited_count: usize)>`
     pub fn move_along_surface(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         start_pos: &[f32; 3],
         end_pos: &[f32; 3],
         filter: &DtQueryFilter,
         visited: &mut [DtPolyRef],
-    ) -> RNResult<([f32; 3], usize)> {
+    ) -> RNResult<(DtQueryStatus, [f32; 3], usize)> {
         let mut visited_count = 0;
         let mut result_pos = [0.0; 3];
-        unsafe {
+        let status = unsafe {
             self.inner().moveAlongSurface(
                 start_ref,
                 start_pos.as_ptr(),
@@ -843,11 +921,11 @@ impl DtNavMeshQuery {
                 visited.len() as i32,
             )
         }
-        .to_result()?;
-        Ok((result_pos, visited_count as usize))
+        .to_query_status()?;
+        Ok((status, result_pos, visited_count as usize))
     }
 
-    /// Returns `Result<(t: f32, hit_normal: [f32; 3], path_count: usize)>`
+    /// Returns `Result<(status: DtQueryStatus, t: f32, hit_normal: [f32; 3], path_count: usize)>`
     pub fn raycast_1(
         &self,
         start_ref: DtPolyRef,
@@ -855,7 +933,7 @@ impl DtNavMeshQuery {
         end_pos: &[f32; 3],
         filter: &DtQueryFilter,
         path: Option<&mut [DtPolyRef]>,
-    ) -> RNResult<(f32, [f32; 3], usize)> {
+    ) -> RNResult<(DtQueryStatus, f32, [f32; 3], usize)> {
         let mut max_path = 0;
         let mut path_ptr = ptr::null_mut();
         if let Some(path) = path {
@@ -866,7 +944,7 @@ impl DtNavMeshQuery {
         let mut t = 0.0;
         let mut hit_normal = [0.0; 3];
         let mut path_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().raycast1(
                 start_ref,
                 start_pos.as_ptr(),
@@ -879,8 +957,8 @@ impl DtNavMeshQuery {
                 max_path as i32,
             )
         }
-        .to_result()?;
-        Ok((t, hit_normal, path_count as usize))
+        .to_query_status()?;
+        Ok((status, t, hit_normal, path_count as usize))
     }
 
     pub fn raycast_2(
@@ -889,37 +967,50 @@ impl DtNavMeshQuery {
         start_pos: &[f32; 3],
         end_pos: &[f32; 3],
         filter: &DtQueryFilter,
-        options: DtStraightPathFlags,
+        options: DtRaycastOptions,
         prev_ref: Option<DtPolyRef>,
+        path: Option<&mut [DtPolyRef]>,
     ) -> RNResult<DtRaycastHit> {
-        let mut hit = DtRaycastHit::default();
-        unsafe {
+        let mut hit = inner::DtRaycastHitInner::default();
+        if let Some(path) = path {
+            hit.path = path.as_mut_ptr();
+            hit.max_path = path.len() as i32;
+        }
+        let status = unsafe {
             self.inner().raycast2(
                 start_ref,
                 start_pos.as_ptr(),
                 end_pos.as_ptr(),
                 filter,
-                options as u32,
+                options,
                 &mut hit,
                 prev_ref.unwrap_or_default(),
             )
         }
-        .to_result()?;
-        Ok(hit)
+        .to_query_status()?;
+
+        Ok(DtRaycastHit {
+            status,
+            t: hit.t,
+            hit_normal: hit.hit_normal,
+            hit_edge_index: hit.hit_edge_index,
+            path_cost: hit.path_cost,
+            path_count: hit.path_count.max(0) as usize,
+        })
     }
 
-    /// Returns `Result<(hit_dist: f32, hit_pos: [f32; 3], hit_normal: [f32; 3])>`
+    /// Returns `Result<(status: DtQueryStatus, hit_dist: f32, hit_pos: [f32; 3], hit_normal: [f32; 3])>`
     pub fn find_distance_to_wall(
-        &self,
+        &mut self,
         start_ref: DtPolyRef,
         center_pos: &[f32; 3],
         max_radius: f32,
         filter: &DtQueryFilter,
-    ) -> RNResult<(f32, [f32; 3], [f32; 3])> {
+    ) -> RNResult<(DtQueryStatus, f32, [f32; 3], [f32; 3])> {
         let mut hit_dist = 0.0;
         let mut hit_pos = [0.0; 3];
         let mut hit_normal = [0.0; 3];
-        unsafe {
+        let status = unsafe {
             self.inner().findDistanceToWall(
                 start_ref,
                 center_pos.as_ptr(),
@@ -930,27 +1021,27 @@ impl DtNavMeshQuery {
                 hit_normal.as_mut_ptr(),
             )
         }
-        .to_result()?;
-        Ok((hit_dist, hit_pos, hit_normal))
+        .to_query_status()?;
+        Ok((status, hit_dist, hit_pos, hit_normal))
     }
 
     pub fn get_poly_wall_segments(
         &self,
         re: DtPolyRef,
         filter: &DtQueryFilter,
-        segment_verts: &mut [DtAABB],
+        segment_verts: &mut [DtSegment],
         segment_refs: Option<&mut [DtPolyRef]>,
-    ) -> RNResult<usize> {
+    ) -> RNResult<(DtQueryStatus, usize)> {
         let mut max_segments = segment_verts.len();
 
         let mut segment_refs_ptr = ptr::null_mut();
         if let Some(segment_refs) = segment_refs {
-            max_segments = segment_refs.len();
+            max_segments = max_segments.min(segment_refs.len());
             segment_refs_ptr = segment_refs.as_mut_ptr();
         }
 
         let mut segment_count = 0;
-        unsafe {
+        let status = unsafe {
             self.inner().getPolyWallSegments(
                 re,
                 filter,
@@ -960,8 +1051,8 @@ impl DtNavMeshQuery {
                 max_segments as i32,
             )
         }
-        .to_result()?;
-        Ok(segment_count as usize)
+        .to_query_status()?;
+        Ok((status, segment_count as usize))
     }
 
     /// Returns `Result<(closest: [f32; 3], pos_over_poly: bool)>`
@@ -994,50 +1085,28 @@ impl DtNavMeshQuery {
 
     #[inline]
     pub fn is_valid_poly_ref(&self, re: DtPolyRef, filter: &DtQueryFilter) -> bool {
-        return unsafe { self.inner().isValidPolyRef(re, filter) };
+        unsafe { self.inner().isValidPolyRef(re, filter) }
     }
 
     #[inline]
     pub fn is_in_closed_list(&self, re: DtPolyRef) -> bool {
-        return unsafe { self.inner().isInClosedList(re) };
-    }
-
-    // pub fn get_node_pool(&self) -> &DtNodePool {
-    //     return unsafe { &*self.inner().getNodePool() };
-    // }
-
-    // pub fn get_attached_nav_mesh(&self) -> &DtNavMesh {
-    //     return unsafe { DtNavMesh::from_ptr(self.inner().getAttachedNavMesh()) };
-    // }
-
-    /// Returns `Result<(random_ref: DtPolyRef, random_pt: [f32; 3])>`
-    pub fn find_random_point(&self, filter: &DtQueryFilter, frand: fn() -> f32) -> RNResult<(DtPolyRef, [f32; 3])> {
-        let mut random_ref = DtPolyRef::default();
-        let mut random_pt = [0.0; 3];
-        unsafe { ffi::dtnmq_findRandomPoint(self.inner(), filter, frand, &mut random_ref, random_pt.as_mut_ptr()) }
-            .to_result()?;
-        Ok((random_ref, random_pt))
+        unsafe { self.inner().isInClosedList(re) }
     }
 
     /// Returns `Result<(random_ref: DtPolyRef, random_pt: [f32; 3])>`
-    pub fn find_random_point_around_circle(
+    pub fn find_random_point<F: FnMut() -> f32>(
         &self,
-        start_ref: DtPolyRef,
-        center_pos: &[f32; 3],
-        max_radius: f32,
         filter: &DtQueryFilter,
-        frand: fn() -> f32,
+        mut frand: F,
     ) -> RNResult<(DtPolyRef, [f32; 3])> {
         let mut random_ref = DtPolyRef::default();
         let mut random_pt = [0.0; 3];
         unsafe {
-            ffi::dtnmq_findRandomPointAroundCircle(
+            ffi::dtnmq_findRandomPoint(
                 self.inner(),
-                start_ref,
-                center_pos.as_ptr(),
-                max_radius,
                 filter,
-                frand,
+                frand_trampoline::<F>,
+                (&mut frand as *mut F) as usize,
                 &mut random_ref,
                 random_pt.as_mut_ptr(),
             )
@@ -1045,4 +1114,36 @@ impl DtNavMeshQuery {
         .to_result()?;
         Ok((random_ref, random_pt))
     }
+
+    /// Returns `Result<(status: DtQueryStatus, random_ref: DtPolyRef, random_pt: [f32; 3])>`
+    pub fn find_random_point_around_circle<F: FnMut() -> f32>(
+        &mut self,
+        start_ref: DtPolyRef,
+        center_pos: &[f32; 3],
+        max_radius: f32,
+        filter: &DtQueryFilter,
+        mut frand: F,
+    ) -> RNResult<(DtQueryStatus, DtPolyRef, [f32; 3])> {
+        let mut random_ref = DtPolyRef::default();
+        let mut random_pt = [0.0; 3];
+        let status = unsafe {
+            ffi::dtnmq_findRandomPointAroundCircle(
+                self.inner(),
+                start_ref,
+                center_pos.as_ptr(),
+                max_radius,
+                filter,
+                frand_trampoline::<F>,
+                (&mut frand as *mut F) as usize,
+                &mut random_ref,
+                random_pt.as_mut_ptr(),
+            )
+        }
+        .to_query_status()?;
+        Ok((status, random_ref, random_pt))
+    }
+}
+
+fn frand_trampoline<F: FnMut() -> f32>(ctx_addr: usize) -> f32 {
+    unsafe { (*(ctx_addr as *mut F))() }
 }
