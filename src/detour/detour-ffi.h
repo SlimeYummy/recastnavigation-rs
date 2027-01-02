@@ -60,6 +60,17 @@ inline dtStatus dtmt_restoreTileState(dtNavMesh& navMesh, dtPolyRef ref, const u
     return navMesh.restoreTileState(const_cast<dtMeshTile*>(tile), data, maxDataSize);
 }
 
+inline dtStatus dtnm_removeTile(dtNavMesh& navMesh, dtTileRef ref, unsigned char** data, int* dataSize) {
+    const dtMeshTile* tile = navMesh.getTileByRef(ref);
+    if (tile == nullptr || tile->header == nullptr) {
+        return DT_FAILURE | DT_INVALID_PARAM;
+    }
+    // Clear DT_TILE_FREE_DATA so dtNavMesh::removeTile transfers ownership of
+    // the dtAlloc-allocated buffer back to Rust's DtBuf instead of freeing it.
+    const_cast<dtMeshTile*>(tile)->flags &= ~DT_TILE_FREE_DATA;
+    return navMesh.removeTile(ref, data, dataSize);
+}
+
 //
 // dtQueryFilter
 //
@@ -81,11 +92,13 @@ inline float dtqf_getCost(const dtQueryFilter& filter, const float* pa, const fl
 //
 
 inline dtStatus dtnmq_findRandomPoint(const dtNavMeshQuery& query,
-    const dtQueryFilter* filter, rust::Fn<float()> frand, dtPolyRef* randomRef, float* randomPt) {
-    return query.findRandomPoint(filter, frand, randomRef, randomPt);
+    const dtQueryFilter* filter, rust::Fn<float(size_t)> frand, size_t ctx, dtPolyRef* randomRef, float* randomPt) {
+    return query.findRandomPoint(filter, [frand, ctx]() { return frand(ctx); }, randomRef, randomPt);
 }
 
 inline dtStatus dtnmq_findRandomPointAroundCircle(const dtNavMeshQuery& query, dtPolyRef startRef, const float* centerPos,
-    const float maxRadius, const dtQueryFilter* filter, rust::Fn<float()> frand, dtPolyRef* randomRef, float* randomPt) {
-    return query.findRandomPointAroundCircle(startRef, centerPos, maxRadius, filter, frand, randomRef, randomPt);
+    const float maxRadius, const dtQueryFilter* filter, rust::Fn<float(size_t)> frand, size_t ctx,
+    dtPolyRef* randomRef, float* randomPt) {
+    return query.findRandomPointAroundCircle(
+        startRef, centerPos, maxRadius, filter, [frand, ctx]() { return frand(ctx); }, randomRef, randomPt);
 }

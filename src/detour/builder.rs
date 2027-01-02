@@ -3,9 +3,9 @@ use static_assertions::const_assert_eq;
 use std::fmt::{self, Debug, Formatter};
 use std::mem;
 
-use crate::detour::base::{DtAABB, DtBuf};
+use crate::detour::base::{DtBuf, DtSegment};
 use crate::detour::mesh::DT_VERTS_PER_POLYGON;
-use crate::error::{RNError, RNResult};
+use crate::error::{BoolToRNResult, RNError, RNResult};
 
 #[cxx::bridge]
 pub(crate) mod ffi {
@@ -37,7 +37,7 @@ pub struct DtNavMeshCreateParams<'t> {
     pub detail_verts: Option<&'t [[f32; 3]]>,
     pub detail_tris: Option<&'t [[u8; 4]]>,
 
-    pub off_mesh_con_verts: Option<&'t [DtAABB]>,
+    pub off_mesh_con_verts: Option<&'t [DtSegment]>,
     pub off_mesh_con_rad: Option<&'t [f32]>,
     pub off_mesh_con_flags: Option<&'t [u16]>,
     pub off_mesh_con_areas: Option<&'t [u8]>,
@@ -172,73 +172,56 @@ impl CxxDtNavMeshCreateParams {
     }
 }
 
-pub fn dt_create_nav_mesh_data(params: &mut DtNavMeshCreateParams) -> RNResult<DtBuf> {
+pub fn dt_create_nav_mesh_data(params: &DtNavMeshCreateParams) -> RNResult<DtBuf> {
     let mut cp = CxxDtNavMeshCreateParams::from(params);
 
-    if cp.vert_count < 3 || cp.vert_count >= 0xFFFF {
+    let poly_count = unpack_len(params.poly_flags);
+    if !(3..=DT_VERTS_PER_POLYGON as i32).contains(&cp.nvp)
+        || (unpack_len(params.polys) as u64) != poly_count as u64 * 2 * cp.nvp as u64
+        || unpack_len(params.poly_areas) != poly_count
+    {
         return Err(RNError::InvalidParam);
     }
 
-    if cp.poly_count < 1 {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.polys) != cp.poly_count * 2 * cp.nvp {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.poly_flags) != cp.poly_count {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.poly_areas) != cp.poly_count {
-        return Err(RNError::InvalidParam);
-    }
-    if cp.nvp < 3 || cp.nvp > DT_VERTS_PER_POLYGON as i32 {
-        return Err(RNError::InvalidParam);
+    if let Some(detail_meshes) = params.detail_meshes {
+        if (params.detail_verts.is_none() || params.detail_tris.is_none())
+            || detail_meshes.len() != cp.poly_count as usize
+        {
+            return Err(RNError::InvalidParam);
+        }
     }
 
-    if cp.detail_meshes.is_null() && unpack_len(params.detail_meshes) != cp.poly_count {
-        return Err(RNError::InvalidParam);
-    }
-
-    if unpack_len(params.off_mesh_con_rad) != cp.off_mesh_con_count {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.off_mesh_con_flags) != cp.off_mesh_con_count {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.off_mesh_con_areas) != cp.off_mesh_con_count {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.off_mesh_con_dir) != cp.off_mesh_con_count {
-        return Err(RNError::InvalidParam);
-    }
-    if unpack_len(params.off_mesh_con_user_id) != cp.off_mesh_con_count {
+    let con_count = unpack_len(params.off_mesh_con_verts);
+    if unpack_len(params.off_mesh_con_rad) != con_count
+        || unpack_len(params.off_mesh_con_flags) != con_count
+        || unpack_len(params.off_mesh_con_areas) != con_count
+        || unpack_len(params.off_mesh_con_dir) != con_count
+        || params
+            .off_mesh_con_user_id
+            .is_some_and(|ids| ids.len() as i32 != con_count)
+    {
         return Err(RNError::InvalidParam);
     }
 
     unsafe {
         let mut buf = DtBuf::default();
-        let res = ffi::dtCreateNavMeshData((&mut cp) as *mut _, &mut buf.data, &mut buf.size);
-        if !res {
-            return Err(RNError::Failed);
-        }
+        ffi::dtCreateNavMeshData((&mut cp) as *mut _, &mut buf.data, &mut buf.size).to_rn_res()?;
         Ok(buf)
     }
 }
 
 #[inline]
 pub fn dt_nav_mesh_header_swap_endian(buf: &mut DtBuf) -> RNResult<()> {
-    let res = unsafe { ffi::dtNavMeshHeaderSwapEndian(buf.data, buf.size) };
-    if !res {
-        return Err(RNError::Failed);
+    if !buf.is_valid() {
+        return Err(RNError::InvalidParam);
     }
-    Ok(())
+    unsafe { ffi::dtNavMeshHeaderSwapEndian(buf.data, buf.size) }.to_rn_res()
 }
 
 #[inline]
 pub fn dt_nav_mesh_data_swap_endian(buf: &mut DtBuf) -> RNResult<()> {
-    let res = unsafe { ffi::dtNavMeshDataSwapEndian(buf.data, buf.size) };
-    if !res {
-        return Err(RNError::Failed);
+    if !buf.is_valid() {
+        return Err(RNError::InvalidParam);
     }
-    Ok(())
+    unsafe { ffi::dtNavMeshDataSwapEndian(buf.data, buf.size) }.to_rn_res()
 }
