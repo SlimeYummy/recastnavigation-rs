@@ -1,6 +1,159 @@
-use cxx::{type_id, ExternType};
+use std::fmt::{self, Debug, Formatter};
+use std::mem;
+use std::ptr;
 
+use crate::detour::mesh::DtMeshHeader;
 use crate::error::{RNError, RNResult};
+use crate::raw;
+
+pub const DT_IN_PROGRESS: u32 = 1 << 29;
+pub const DT_BUFFER_TOO_SMALL: u32 = 1 << 4;
+pub const DT_OUT_OF_NODES: u32 = 1 << 5;
+pub const DT_PARTIAL_RESULT: u32 = 1 << 6;
+
+const DT_QUERY_STATUS_MASK: u32 = DT_IN_PROGRESS | DT_BUFFER_TOO_SMALL | DT_OUT_OF_NODES | DT_PARTIAL_RESULT;
+
+/// Non-error status flags returned alongside successful (or in-progress)
+/// `DtNavMeshQuery` results.
+///
+/// Only the non-error Detour flags (`DT_IN_PROGRESS`, `DT_BUFFER_TOO_SMALL`,
+/// `DT_OUT_OF_NODES`, `DT_PARTIAL_RESULT`) are retained; all other bits are
+/// masked out, and hard failures are returned as `Err(RNError)`.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DtQueryStatus(u32);
+
+impl DtQueryStatus {
+    /// Returns the raw masked bitflags (containing only `DT_IN_PROGRESS`,
+    /// `DT_BUFFER_TOO_SMALL`, `DT_OUT_OF_NODES`, and/or `DT_PARTIAL_RESULT`).
+    #[inline]
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `flags` are set.
+    #[inline]
+    pub fn contains(self, flags: u32) -> bool {
+        (self.0 & flags) == flags
+    }
+
+    /// Returns `true` when the query completed cleanly with no special flags.
+    #[inline]
+    pub fn is_complete(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when a sliced query is still in progress.
+    #[inline]
+    pub fn is_in_progress(self) -> bool {
+        self.0 & DT_IN_PROGRESS != 0
+    }
+
+    /// Returns `true` when the query produced a best-guess partial result.
+    #[inline]
+    pub fn is_partial(self) -> bool {
+        self.0 & DT_PARTIAL_RESULT != 0
+    }
+
+    /// Returns `true` when an output buffer filled up and results were truncated.
+    #[inline]
+    pub fn is_buffer_too_small(self) -> bool {
+        self.0 & DT_BUFFER_TOO_SMALL != 0
+    }
+
+    /// Returns `true` when the query ran out of search nodes in its node pool.
+    #[inline]
+    pub fn is_out_of_nodes(self) -> bool {
+        self.0 & DT_OUT_OF_NODES != 0
+    }
+}
+
+impl Debug for DtQueryStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.is_complete() {
+            return f.write_str("DtQueryStatus(Complete)");
+        }
+        f.write_str("DtQueryStatus(")?;
+        let mut first = true;
+        for (bit, name) in [
+            (DT_IN_PROGRESS, "InProgress"),
+            (DT_PARTIAL_RESULT, "Partial"),
+            (DT_BUFFER_TOO_SMALL, "BufferTooSmall"),
+            (DT_OUT_OF_NODES, "OutOfNodes"),
+        ] {
+            if self.0 & bit != 0 {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        f.write_str(")")
+    }
+}
+
+pub(crate) mod inner {
+    use super::*;
+    use cxx::{type_id, ExternType};
+
+    const DT_FAILURE: u32 = 1 << 31;
+    const DT_SUCCESS: u32 = 1 << 30;
+
+    const DT_STATUS_DETAIL_MASK: u32 = 0x0ffffff;
+    const DT_WRONG_MAGIC: u32 = 1 << 0;
+    const DT_WRONG_VERSION: u32 = 1 << 1;
+    const DT_OUT_OF_MEMORY: u32 = 1 << 2;
+    const DT_INVALID_PARAM: u32 = 1 << 3;
+    const DT_ALREADY_OCCUPIED: u32 = 1 << 7;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct DtStatus(pub(crate) u32);
+
+    unsafe impl ExternType for DtStatus {
+        type Id = type_id!("dtStatus");
+        type Kind = cxx::kind::Trivial;
+    }
+
+    impl DtStatus {
+        #[inline]
+        pub(crate) fn to_query_status(self) -> RNResult<DtQueryStatus> {
+            if self.0 & DT_FAILURE != 0 {
+                self.to_result()?;
+                unreachable!()
+            } else if self.0 & (DT_SUCCESS | DT_IN_PROGRESS) != 0 {
+                Ok(DtQueryStatus(self.0 & DT_QUERY_STATUS_MASK))
+            } else {
+                Err(RNError::Failed)
+            }
+        }
+
+        #[inline]
+        pub(crate) fn to_result(self) -> RNResult<()> {
+            if self.0 & DT_SUCCESS != 0 {
+                Ok(())
+            } else if self.0 & DT_FAILURE != 0 {
+                let detail = self.0 & DT_STATUS_DETAIL_MASK;
+                if detail & DT_WRONG_MAGIC != 0 {
+                    Err(RNError::WrongMagic)
+                } else if detail & DT_WRONG_VERSION != 0 {
+                    Err(RNError::WrongVersion)
+                } else if detail & DT_OUT_OF_MEMORY != 0 {
+                    Err(RNError::OutOfMemory)
+                } else if detail & DT_INVALID_PARAM != 0 {
+                    Err(RNError::InvalidParam)
+                } else if detail & DT_BUFFER_TOO_SMALL != 0 {
+                    Err(RNError::BufferTooSmall)
+                } else if detail & DT_ALREADY_OCCUPIED != 0 {
+                    Err(RNError::AlreadyOccupied)
+                } else {
+                    Err(RNError::Failed)
+                }
+            } else {
+                Err(RNError::Failed)
+            }
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -9,64 +162,31 @@ pub struct DtAABB {
     pub b: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DtSegment {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+}
+
 #[allow(dead_code)]
 #[cxx::bridge]
 pub(crate) mod ffi {
+    #[repr(u32)]
+    enum dtAllocHint {
+        DT_ALLOC_PERM,
+        DT_ALLOC_TEMP,
+    }
+
     unsafe extern "C++" {
         include!("recastnavigation-rs/src/detour/detour-ffi.h");
 
-        type dtStatus = crate::detour::base::DtStatus;
-
+        type dtAllocHint;
         type c_void;
+        fn dtAlloc(size: usize, hint: dtAllocHint) -> *mut c_void;
         unsafe fn dtFree(ptr: *mut c_void);
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DtStatus(pub u32);
-
-unsafe impl ExternType for DtStatus {
-    type Id = type_id!("dtStatus");
-    type Kind = cxx::kind::Trivial;
-}
-
-impl DtStatus {
-    pub fn to_result(self) -> RNResult<()> {
-        if self.0 & DT_SUCCESS != 0 {
-            Ok(())
-        } else if self.0 & DT_FAILURE != 0 {
-            match self.0 & DT_STATUS_DETAIL_MASK {
-                DT_WRONG_MAGIC => return Err(RNError::WrongMagic),
-                DT_WRONG_VERSION => return Err(RNError::WrongVersion),
-                DT_OUT_OF_MEMORY => return Err(RNError::OutOfMemory),
-                DT_INVALID_PARAM => return Err(RNError::InvalidParam),
-                DT_BUFFER_TOO_SMALL => return Err(RNError::BufferTooSmall),
-                DT_OUT_OF_NODES => return Err(RNError::OutOfNodes),
-                DT_PARTIAL_RESULT => return Err(RNError::PartialResult),
-                DT_ALREADY_OCCUPIED => return Err(RNError::AlreadyOccupied),
-                _ => return Err(RNError::Failed),
-            }
-        } else if self.0 & DT_IN_PROGRESS != 0 {
-            return Err(RNError::InProgress);
-        } else {
-            return Err(RNError::Failed);
-        }
-    }
-}
-
-const DT_FAILURE: u32 = 1 << 31;
-const DT_SUCCESS: u32 = 1 << 30;
-const DT_IN_PROGRESS: u32 = 1 << 29;
-
-const DT_STATUS_DETAIL_MASK: u32 = 0x0ffffff;
-const DT_WRONG_MAGIC: u32 = 1 << 0;
-const DT_WRONG_VERSION: u32 = 1 << 1;
-const DT_OUT_OF_MEMORY: u32 = 1 << 2;
-const DT_INVALID_PARAM: u32 = 1 << 3;
-const DT_BUFFER_TOO_SMALL: u32 = 1 << 4;
-const DT_OUT_OF_NODES: u32 = 1 << 5;
-const DT_PARTIAL_RESULT: u32 = 1 << 6;
-const DT_ALREADY_OCCUPIED: u32 = 1 << 7;
 
 #[derive(Debug)]
 pub struct DtBuf {
@@ -89,6 +209,40 @@ impl Drop for DtBuf {
 }
 
 impl DtBuf {
+    /// Allocates a Detour-owned buffer (`dtAlloc(..., DT_ALLOC_PERM)`) and copies `bytes` into it.
+    ///
+    /// When passed to `DtNavMesh::with_data` or `DtNavMesh::add_tile`, Detour validates the
+    /// header magic/version, 9-section layout bounds, and internal polygon/detail/BV-tree/off-mesh
+    /// indices before installing the tile.
+    pub fn new(bytes: &[u8]) -> RNResult<DtBuf> {
+        if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+            return Err(RNError::InvalidParam);
+        }
+        let data = ffi::dtAlloc(bytes.len(), ffi::dtAllocHint::DT_ALLOC_PERM) as *mut u8;
+        if data.is_null() {
+            return Err(RNError::OutOfMemory);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        }
+        Ok(DtBuf::from_raw(data, bytes.len() as i32))
+    }
+
+    /// Allocates a zero-initialized Detour-owned buffer (`dtAlloc(..., DT_ALLOC_PERM)`).
+    pub(crate) fn alloc_zeroed(len: usize) -> RNResult<DtBuf> {
+        if len == 0 || len > i32::MAX as usize {
+            return Err(RNError::InvalidParam);
+        }
+        let data = ffi::dtAlloc(len, ffi::dtAllocHint::DT_ALLOC_PERM) as *mut u8;
+        if data.is_null() {
+            return Err(RNError::OutOfMemory);
+        }
+        unsafe {
+            ptr::write_bytes(data, 0, len);
+        }
+        Ok(DtBuf::from_raw(data, len as i32))
+    }
+
     #[inline]
     pub(crate) fn from_raw(data: *mut u8, size: i32) -> DtBuf {
         DtBuf { data, size }
@@ -96,12 +250,19 @@ impl DtBuf {
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        return unsafe { std::slice::from_raw_parts(self.data, self.size as usize) };
+        unsafe { raw::slice(self.data, self.size as usize) }
     }
 
+    /// Returns a mutable slice of the underlying Detour tile buffer.
+    ///
+    /// # Safety
+    ///
+    /// Mutating bytes inside `DtBuf` can corrupt the embedded `DtMeshHeader` or
+    /// internal polygon/detail/BV-tree indices. Callers must preserve valid
+    /// Detour tile invariants before passing the buffer to `DtNavMesh`.
     #[inline]
-    pub fn as_slice_mut(&mut self) -> &mut [u8] {
-        return unsafe { std::slice::from_raw_parts_mut(self.data, self.size as usize) };
+    pub unsafe fn as_slice_mut(&mut self) -> &mut [u8] {
+        unsafe { raw::slice_mut(self.data, self.size as usize) }
     }
 
     #[inline]
@@ -112,6 +273,11 @@ impl DtBuf {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        !self.data.is_null() && self.size >= 0 && self.len() >= mem::size_of::<DtMeshHeader>()
     }
 }
 
@@ -212,13 +378,13 @@ pub fn dt_vnormalize(a: &[f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-pub fn dt_visinf(a: &[f32; 3]) -> bool {
-    a[0].is_infinite() && a[1].is_infinite() && a[2].is_infinite()
+pub fn dt_visfinite(a: &[f32; 3]) -> bool {
+    a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
 }
 
 #[inline]
-pub fn dt_visinf_2d(a: &[f32; 3]) -> bool {
-    a[0].is_infinite() && a[2].is_infinite()
+pub fn dt_visfinite_2d(a: &[f32; 3]) -> bool {
+    a[0].is_finite() && a[2].is_finite()
 }
 
 #[inline]
@@ -236,7 +402,28 @@ pub fn dt_tri_area_2d(a: &[f32; 3], b: &[f32; 3], c: &[f32; 3]) -> f32 {
 }
 
 #[inline]
-pub fn dt_overlap_bounds(amin: &[i32; 3], amax: &[i32; 3], bmin: &[i32; 3], bmax: &[i32; 3]) -> bool {
+pub fn dt_overlap_bounds(amin: &[f32; 3], amax: &[f32; 3], bmin: &[f32; 3], bmax: &[f32; 3]) -> bool {
+    let mut overlap = true;
+    overlap = if amin[0] > bmax[0] || amax[0] < bmin[0] {
+        false
+    } else {
+        overlap
+    };
+    overlap = if amin[1] > bmax[1] || amax[1] < bmin[1] {
+        false
+    } else {
+        overlap
+    };
+    overlap = if amin[2] > bmax[2] || amax[2] < bmin[2] {
+        false
+    } else {
+        overlap
+    };
+    overlap
+}
+
+#[inline]
+pub fn dt_overlap_quant_bounds(amin: &[u16; 3], amax: &[u16; 3], bmin: &[u16; 3], bmax: &[u16; 3]) -> bool {
     let mut overlap = true;
     overlap = if amin[0] > bmax[0] || amax[0] < bmin[0] {
         false
